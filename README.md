@@ -19,6 +19,16 @@ curl -fsSL https://raw.githubusercontent.com/adisonh/up-cli/main/install.sh | sh
 
 For Apple Silicon Macs with macOS 15 or newer, and for Linux. Intel Macs don't work yet. It downloads one program to `~/.local/bin`, checks it, and says what to do if that folder isn't on your PATH. Run it again to update. To uninstall, run `up stop --all`, then delete `~/.local/bin/up` and `~/.local/state/up`.
 
+### Windows
+
+`up` runs in [WSL 2](https://learn.microsoft.com/windows/wsl/install), which is Linux inside Windows. If you don't have it, open PowerShell as administrator, run this and restart:
+
+```powershell
+wsl --install
+```
+
+Then open Ubuntu from the Start menu and run the install line above there. Use `up` from Ubuntu too. Projects on your Windows drive are under `/mnt/c`, and their pages open in your normal browser. The tools a project needs, such as Node, have to be installed in Ubuntu.
+
 ## The first run
 
 `up` runs whatever a project tells it to, so the first time it shows the commands and asks whether you trust them. It asks again if they change. It compares the commands and npm scripts it shows, not every file they use.
