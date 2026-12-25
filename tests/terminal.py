@@ -532,8 +532,8 @@ def case_foreground():
     assert up.end() == 0
 
 
-def case_long_log():
-    dir = project("long", {"up.toml": toml(x="i=0; while [ $i -lt 400 ]; do printf 'line-%s-%030000d\\n' $i 0; i=$((i+1)); done; echo all-done")})
+def case_long_log(name="long", **tools):
+    dir = project(name, {"up.toml": toml(x="i=0; while [ $i -lt 400 ]; do printf 'line-%s-%030000d\\n' $i 0; i=$((i+1)); done; echo all-done")}, tools)
     up = Up(dir, "-y")
     time.sleep(1.5)  # a slow terminal, so the log is replaced faster than it is shown
     out, end = bytearray(), time.time() + 40
@@ -545,8 +545,13 @@ def case_long_log():
     assert len(seen) == 400 or b"too fast to show" in out, f"{400 - len(seen)} lines lost without saying so"
     print("long_log: saw", len(seen), "of 400", file=sys.stderr)
     assert up.end() == 0
-    logs = sorted((ROOT / "long-state/up").glob("*.log*"))
+    logs = sorted((ROOT / f"{name}-state/up").glob("*.log*"))
     assert sum(l.stat().st_size for l in logs) < 11 << 20 and all(l.stat().st_mode & 0o77 == 0 for l in logs)
+
+
+def case_long_log_slow_start():
+    """Setting up the keyboard takes so long that the log is replaced meanwhile."""
+    case_long_log("slowstart", stty='sleep 2\nexec /bin/stty "$@"\n')
 
 
 def case_stubborn_restart():
