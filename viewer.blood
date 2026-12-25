@@ -9,6 +9,8 @@ const MISSED_MAX: u64 = 65536
 
 const READ_MAX: u64 = 1 << 20
 
+const TOO_FAST: str = "up │ some output came too fast to show\n"
+
 struct View {
     dir: str
     color: bool
@@ -72,11 +74,17 @@ pub fn view(dir: str, back: bool, color: bool, cwd: str) -> u8
 {
     std.sys.Process.ignore_sigpipe()
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    // Kept open while it's being read, so the system can't give its id to a newer log. Opened
+    // before the keys, which can take long enough on a busy computer to miss the first lines.
+    let log: Option<std.os.Fd> = open_log(dir)
     let saved = open_keys()
     let v = View { dir: dir.clone(), color, out: std.bytes.Bytes.new(), missed: std.bytes.Bytes.new() }
-    // Kept open while it's being read, so the system can't give its id to a newer log.
-    let log: Option<std.os.Fd> = open_log(dir)
-    if back { say(mut v, "${title_of(dir)} is already running"); skip_to_recent(mut v, log) }
+    if back {
+        say(mut v, "${title_of(dir)} is already running")
+        skip_to_recent(mut v, log)
+    } else if inode_at("${memory_file(dir, "log")}.old") != 0 {
+        say(mut v, "some output came too fast to show")
+    }
     if !saved.is_empty() { say(mut v, view_help(dir)) }
 
     let input = std.bytes.Bytes.new()
@@ -255,8 +263,10 @@ fn read_log(mut v: View, mut log: Option<std.os.Fd>, mut into: std.bytes.Bytes) 
         v.at += std.sys.Fs.read_at(fd, v.at, READ_MAX, mut into) ?? 0
     }
     if into.len() > 0 || newest == 0 || newest == current { return into.len() > 0 }
-    if current != 0 && inode_at("$path.old") != current { into.push_str("up │ some output came too fast to show\n") }
+    // Opened before asking which log came just before it. The other way round, a log that came and
+    // went in between would be skipped without a word.
     let old = std.mem.replace(mut log, open_log(v.dir))
+    if current != 0 && inode_at("$path.old") != current { into.push_str(TOO_FAST) }
     if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     v.at = 0
     if log is .Some(fd) { v.at = std.sys.Fs.read_at(fd, 0, READ_MAX, mut into) ?? 0 }
