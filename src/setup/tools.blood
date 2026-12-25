@@ -4,7 +4,7 @@ namespace up
 struct Tool {
     command: str
     name: str
-    /// Its Homebrew package.
+    /// Its Homebrew package, or empty when Homebrew has none that works.
     brew: str
     site: str
 }
@@ -32,6 +32,55 @@ fn known_tools() -> Vec<Tool> {
         tool("gradle", "Gradle", "gradle", "https://gradle.org/install"),
         tool("dotnet", ".NET", "dotnet", "https://dotnet.microsoft.com/download"),
         tool("docker", "Docker", "--cask docker", "https://docs.docker.com/get-docker"),
+        tool("node", "Node.js", "node", "https://nodejs.org"),
+        tool("npx", "Node.js", "node", "https://nodejs.org"),
+        tool("deno", "Deno", "deno", "https://deno.com"),
+        tool("ruby", "Ruby", "ruby", "https://ruby-lang.org"),
+        tool("rackup", "Rackup", "ruby", "https://github.com/rack/rackup"),
+        tool("java", "Java", "openjdk", "https://adoptium.net"),
+        tool("kotlin", "Kotlin", "kotlin", "https://kotlinlang.org"),
+        tool("kotlinc", "Kotlin", "kotlin", "https://kotlinlang.org"),
+        tool("sbt", "sbt", "sbt", "https://www.scala-sbt.org/download"),
+        tool("scala-cli", "Scala CLI", "scala-cli", "https://scala-cli.virtuslab.org/install"),
+        tool("groovy", "Groovy", "groovy", "https://groovy-lang.org/install.html"),
+        tool("lein", "Leiningen", "leiningen", "https://leiningen.org"),
+        tool("clojure", "Clojure", "clojure/tools/clojure", "https://clojure.org/guides/install_clojure"),
+        tool("cc", "a C compiler", "llvm", "https://clang.llvm.org"),
+        tool("c++", "a C++ compiler", "llvm", "https://clang.llvm.org"),
+        tool("cmake", "CMake", "cmake", "https://cmake.org/download"),
+        tool("meson", "Meson", "meson", "https://mesonbuild.com/Getting-meson.html"),
+        tool("swift", "Swift", "swift", "https://swift.org/install"),
+        tool("zig", "Zig", "zig", "https://ziglang.org/download"),
+        tool("nim", "Nim", "nim", "https://nim-lang.org/install.html"),
+        tool("nimble", "Nim", "nim", "https://nim-lang.org/install.html"),
+        tool("crystal", "Crystal", "crystal", "https://crystal-lang.org/install"),
+        tool("dub", "D's dub", "dub", "https://dlang.org/download.html"),
+        tool("v", "V", "vlang", "https://vlang.io"),
+        tool("odin", "Odin", "odin", "https://odin-lang.org/docs/install"),
+        tool("fpm", "Fortran's fpm", "fortran-lang/fortran/fpm", "https://fpm.fortran-lang.org"),
+        tool("alr", "Ada's Alire", "", "https://alire.ada.dev"),
+        tool("stack", "Haskell's Stack", "haskell-stack", "https://haskellstack.org"),
+        tool("cabal", "Haskell's Cabal", "cabal-install", "https://haskell.org/ghcup"),
+        tool("runghc", "Haskell", "ghc", "https://haskell.org/ghcup"),
+        tool("ocaml", "OCaml", "ocaml", "https://ocaml.org/install"),
+        tool("dune", "OCaml's Dune", "dune", "https://dune.build/install"),
+        tool("elixir", "Elixir", "elixir", "https://elixir-lang.org/install.html"),
+        tool("gleam", "Gleam", "gleam", "https://gleam.run/getting-started/installing"),
+        tool("elm", "Elm", "elm", "https://guide.elm-lang.org/install/elm.html"),
+        tool("dart", "Dart", "dart-lang/dart/dart", "https://dart.dev/get-dart"),
+        tool("flutter", "Flutter", "--cask flutter", "https://docs.flutter.dev/get-started/install"),
+        tool("julia", "Julia", "julia", "https://julialang.org/downloads"),
+        tool("Rscript", "R", "r", "https://r-project.org"),
+        tool("lua", "Lua", "lua", "https://lua.org/download.html"),
+        tool("love", "LÖVE", "", "https://love2d.org"),
+        tool("perl", "Perl", "perl", "https://perl.org/get.html"),
+        tool("swipl", "SWI-Prolog", "swi-prolog", "https://swi-prolog.org/Download.html"),
+        tool("racket", "Racket", "minimal-racket", "https://download.racket-lang.org"),
+        tool("raku", "Raku", "rakudo-star", "https://raku.org/downloads"),
+        tool("janet", "Janet", "janet", "https://janet-lang.org"),
+        tool("tclsh", "Tcl", "tcl-tk", "https://tcl-lang.org"),
+        tool("hugo", "Hugo", "hugo", "https://gohugo.io/installation"),
+        tool("task", "Task", "go-task", "https://taskfile.dev/installation"),
         tool("make", "make", "make", "https://www.gnu.org/software/make"),
         tool("just", "just", "just", "https://just.systems"),
     ]
@@ -45,7 +94,7 @@ pub fn check_tools(installs: Vec<Install>, services: Vec<Service>, asking: Askin
 {
     let commands: Vec<str> = []
     for s in services {
-        commands.push(first_word(s.run))
+        for part in s.run.split(" && ") { commands.push(first_word(part)) }
         for i in installs { if i.wanted_by == s.dir { commands.push(first_word(i.command)) } }
     }
     let ok = true
@@ -56,7 +105,7 @@ pub fn check_tools(installs: Vec<Install>, services: Vec<Service>, asking: Askin
             std.sys.Fs.make_dir_all(tools_dir())?
             if run_here(["corepack", "enable", "--install-directory", tools_dir(), t.command.clone()], "/")? is .Code(0) { continue }
         }
-        let how = if on_path("brew") { "Install it with `brew install ${t.brew}`" } else { "Get it from ${t.site}" }
+        let how = if !t.brew.is_empty() && on_path("brew") { "Install it with `brew install ${t.brew}`" } else { "Get it from ${t.site}" }
         std.sys.Stdio.eprintln("up: this project needs ${t.name}, which isn't installed. $how, then run `up` again.")
         ok = false
     }

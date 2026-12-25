@@ -7,8 +7,13 @@ pub fn server_in(dir: str, mut installs: Vec<Install>) -> Option<Service> needs 
     if has(dir, "artisan") { return .Some(laravel(dir, mut installs)) }
     if has(dir, "bin/rails") { return .Some(one("rails", "bin/rails server", dir, .Some(3000))) }
     if read(dir, "mix.exs") is .Some(text) {
-        if text.contains(":phoenix") { return .Some(one("phoenix", "mix phx.server", dir, .None)) }
+        if text.contains(":phoenix") {
+            for i in mix_installs(dir) { installs.push(i.clone()) }
+            return .Some(one("phoenix", "mix phx.server", dir, .None))
+        }
     }
+    if ruby_server(dir) is .Some(s) { return .Some(s) }
+    if php_server(dir, mut installs) is .Some(s) { return .Some(s) }
     if python_server(dir, mut installs) is .Some(s) { return .Some(s) }
     if java_server(dir) is .Some(s) { return .Some(s) }
     if cargo_run(dir) is .Some(run) { return .Some(one("app", run, dir, .None)) }
@@ -43,11 +48,33 @@ fn laravel(dir: str, mut installs: Vec<Install>) -> Service needs { std.sys.Fs }
     one("laravel", "php artisan serve", dir, .Some(8000))
 }
 
+fn ruby_server(dir: str) -> Option<Service> needs { std.sys.Fs } {
+    let gems = read(dir, "Gemfile") ?? ""
+    if has(dir, "_config.yml") && gems.contains("jekyll") { return .Some(one("jekyll", "bundle exec jekyll serve", dir, .Some(4000))) }
+    if !has(dir, "config.ru") { return .None }
+    let server = if gems.contains("puma") { "puma -p 9292" } else { "rackup" }
+    .Some(one("rack", "${bundled(dir)}$server", dir, .Some(9292)))
+}
+
+/// Symfony, or any PHP site, on PHP's own development server.
+fn php_server(dir: str, mut installs: Vec<Install>) -> Option<Service> needs { std.sys.Fs } {
+    let folder = if has(dir, "public/index.php") { " -t public" } else if has(dir, "index.php") { "" } else { return .None }
+    // PHP puts an `index.php` that only says "Silence is golden" in folders that aren't sites.
+    if folder.is_empty() && (read(dir, "index.php") ?? "").contains("Silence is golden") { return .None }
+    if (read(dir, "composer.json") ?? "").contains("\"require\"") && !has(dir, "vendor") {
+        installs.push(Install { dir: dir.clone(), missing: "vendor folder", command: "composer install", wanted_by: dir.clone() })
+    }
+    .Some(one("php", "php -S localhost:8000$folder", dir, .Some(8000)))
+}
+
 // Python
 
 const PYTHON_FILES: [str; 9] = [
     "main.py", "app.py", "app/main.py", "src/main.py", "server.py", "api.py", "wsgi.py", "app/app.py", "streamlit_app.py",
 ]
+
+/// Frameworks whose apps need a separate server program, as FastAPI's do.
+const ASGI_FRAMEWORKS: [str; 3] = ["Starlette", "Litestar", "Quart"]
 
 fn python_server(dir: str, mut installs: Vec<Install>) -> Option<Service> needs { std.sys.Fs } {
     if read(dir, ".flaskenv") is .Some(text) {
@@ -61,6 +88,14 @@ fn python_server(dir: str, mut installs: Vec<Install>) -> Option<Service> needs 
         }
         if app_variable(text, "Flask(").is_some() || (text.contains("import create_app") && text.contains("= create_app(")) {
             return .Some(one("flask", "${python(dir, mut installs)} -m flask --app $module run --debug", dir, .Some(5000)))
+        }
+        for f in ASGI_FRAMEWORKS {
+            if app_variable(text, "$f(") is .Some(name) {
+                return .Some(one(std.text.ascii_lower_str(f), "${python(dir, mut installs)} -m uvicorn $module:$name --reload", dir, .Some(8000)))
+            }
+        }
+        if app_variable(text, "Sanic(") is .Some(name) {
+            return .Some(one("sanic", "${python(dir, mut installs)} -m sanic $module:$name --dev", dir, .Some(8000)))
         }
         if text.contains("import streamlit") {
             // Otherwise its first start waits for an email address, which nobody can type here.

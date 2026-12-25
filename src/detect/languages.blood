@@ -1,0 +1,470 @@
+/// Recognizes a plain program by its programming language, when no framework, dev script or Docker
+/// setup says how the project starts. Two strengths of evidence, tried at different times:
+/// build files such as `build.zig`, then single source files such as `main.py`.
+namespace up
+
+/// The program that a language's own build file in `dir` describes. A library, which has nothing
+/// to run, gives nothing.
+pub fn program_from_build_file(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { names.push(e.name.clone()) }
+
+    // Java, Kotlin, Scala and Clojure
+    if read(dir, "pom.xml") is .Some(text) {
+        if !text.contains("<packaging>pom</packaging>") {
+            if jvm_main_class(dir) is .Some(class) {
+                let mvn = wrapper(dir, "mvnw", "mvn")
+                return single("pom.xml", "app", "$mvn compile exec:java -Dexec.mainClass=$class", dir, .None)
+            }
+        }
+    }
+    if gradle_program(dir) is .Some(p) { return .Some(p) }
+    if read(dir, "build.sbt") is .Some(text) {
+        if text.contains("PlayScala") || text.contains("PlayJava") { return single("build.sbt", "app", "sbt run", dir, .Some(9000)) }
+        if jvm_main_class(dir).is_some() { return single("build.sbt", "app", "sbt run", dir, .None) }
+    }
+    if has(dir, "project.scala") { return single("project.scala", "app", "scala-cli run .", dir, .None) }
+    if read(dir, "project.clj") is .Some(text) {
+        if text.contains(":ring ") { return single("project.clj", "app", "lein ring server-headless", dir, .Some(3000)) }
+        if text.contains(":main ") { return single("project.clj", "app", "lein run", dir, .None) }
+    }
+    if read(dir, "deps.edn") is .Some(text) {
+        for alias in ["dev", "run"] {
+            let .Ok(at) = (try text.find(":$alias ")) else { continue }
+            // The options of this alias come after its name.
+            let main = text[at..].find(":main-opts") ?? text.len()
+            let exec = text[at..].find(":exec-fn") ?? text.len()
+            if main < exec { return single("deps.edn", "app", "clojure -M:$alias", dir, .None) }
+            if exec < main { return single("deps.edn", "app", "clojure -X:$alias", dir, .None) }
+        }
+    }
+
+    // C and C++
+    if read(dir, "CMakeLists.txt") is .Some(text) {
+        if cmake_program(dir, text) is .Some(program) {
+            return single("CMakeLists.txt", "app", "cmake -S . -B build && cmake --build build && ./build/$program", dir, .None)
+        }
+    }
+    if read(dir, "meson.build") is .Some(text) {
+        if quoted_after(text, "executable(") is .Some(name) {
+            return single("meson.build", "app", "meson setup build && meson compile -C build && ./build/$name", dir, .None)
+        }
+    }
+
+    // Languages whose build tool runs the program itself
+    if read(dir, "build.zig") is .Some(text) {
+        if text.contains("step(\"run\"") { return single("build.zig", "app", "zig build run", dir, .None) }
+    }
+    if has(dir, "dub.json") || has(dir, "dub.sdl") {
+        if has(dir, "source/app.d") || has(dir, "src/app.d") {
+            return single(if has(dir, "dub.json") { "dub.json" } else { "dub.sdl" }, "app", "dub run", dir, .None)
+        }
+    }
+    if read(dir, "shard.yml") is .Some(text) {
+        if crystal_main(text) is .Some(file) { return single("shard.yml", "app", "crystal run $file", dir, .None) }
+    }
+    if read(dir, "gleam.toml") is .Some(text) {
+        if quoted_after(text, "name") is .Some(name) {
+            if (read(dir, "src/$name.gleam") ?? "").contains("pub fn main(") { return single("gleam.toml", "app", "gleam run", dir, .None) }
+        }
+    }
+    if has(dir, "dune-project") && has(dir, "bin/main.ml") { return single("dune-project", "app", "dune exec ./bin/main.exe", dir, .None) }
+    if has(dir, "fpm.toml") && has(dir, "app") { return single("fpm.toml", "app", "fpm run", dir, .None) }
+    if has(dir, "alire.toml") {
+        if !(read(dir, "alire.toml") ?? "").contains("executables = []") && has(dir, "src") {
+            if (read(dir, "alire.toml") ?? "").contains("executables") { return single("alire.toml", "app", "alr run", dir, .None) }
+        }
+    }
+    if has(dir, "v.mod") && (has(dir, "main.v") || has(dir, "src/main.v")) { return single("v.mod", "app", "v run .", dir, .None) }
+    if haskell_program(dir, names) is .Some(p) { return .Some(p) }
+    for n in names {
+        if n.ends_with(".nimble") {
+            for line in (read(dir, n) ?? "").lines() {
+                if line.starts_with("bin ") || line.starts_with("bin=") { return single(n, "app", "nimble run", dir, .None) }
+            }
+        }
+    }
+
+    if read(dir, "mix.exs") is .Some(text) {
+        // `mod:` names the module that starts with the program. Without it nothing would stay running.
+        if text.contains("mod: {") {
+            return .Some(Plan { source: "mix.exs", services: [one("app", "mix run --no-halt", dir, .None)], installs: mix_installs(dir) })
+        }
+    }
+    if dart_program(dir) is .Some(p) { return .Some(p) }
+    if dotnet_console(dir, names) is .Some(p) { return .Some(p) }
+    if deno_program(dir) is .Some(p) { return .Some(p) }
+    if read(dir, "elm.json") is .Some(text) {
+        if text.contains("\"application\"") { return single("elm.json", "app", "elm reactor", dir, .Some(8000)) }
+    }
+    if has(dir, "hugo.toml") || has(dir, "hugo.yaml") {
+        return single(if has(dir, "hugo.toml") { "hugo.toml" } else { "hugo.yaml" }, "site", "hugo server", dir, .Some(1313))
+    }
+    .None
+}
+
+/// A general "run" command that isn't tied to a language: `make run`, `just run` or `task dev`.
+pub fn program_from_run_task(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    for name in ["run", "serve", "start"] {
+        for file in ["Makefile", "makefile", "GNUmakefile"] {
+            if has_target(read(dir, file) ?? "", name) { return single(file, "app", "make $name", dir, .None) }
+        }
+        for file in ["justfile", "Justfile"] {
+            if has_target(read(dir, file) ?? "", name) { return single(file, "app", "just $name", dir, .None) }
+        }
+    }
+    for file in ["Taskfile.yml", "Taskfile.yaml"] {
+        let text = read(dir, file) ?? ""
+        for name in ["dev", "run", "serve", "start"] {
+            for line in text.lines() { if line.trim_end() == "  $name:" { return single(file, "app", "task $name", dir, .None) } }
+        }
+    }
+    .None
+}
+
+// Build files
+
+/// The gradle `run` task, which the `application` plugin and those built on it add.
+fn gradle_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    let gradle = wrapper(dir, "gradlew", "gradle")
+    for file in ["build.gradle", "build.gradle.kts"] {
+        if read(dir, file) is .Some(text) {
+            if text.contains("PlayScala") { continue }
+            if gradle_applies(text, "io.quarkus") { return single(file, "app", "$gradle quarkusDev", dir, .Some(8080)) }
+            if gradle_runs(text) { return single(file, "app", "$gradle run", dir, .None) }
+        }
+    }
+    if !has(dir, "settings.gradle") && !has(dir, "settings.gradle.kts") { return .None }
+    // `gradle init` puts the program in a folder such as `app`.
+    let found: Vec<str> = []
+    for name in child_dirs(dir) {
+        for file in ["build.gradle", "build.gradle.kts"] {
+            if gradle_runs(read(dir, "$name/$file") ?? "") { found.push(name.clone()) }
+        }
+    }
+    if found.len() == 1 { single("${found[0]}'s build.gradle", "app", "$gradle :${found[0]}:run", dir, .None) } else { .None }
+}
+
+fn gradle_runs(text: str) -> bool {
+    for line in text.lines() { if line.trim() == "application" { return true } }
+    for plugin in ["application", "io.ktor.plugin", "io.micronaut.application", "org.openjfx.javafxplugin"] {
+        if gradle_applies(text, plugin) { return true }
+    }
+    false
+}
+
+/// Whether a Gradle file turns `plugin` on. With `apply false` it is only named for other folders.
+fn gradle_applies(text: str, plugin: str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.contains("apply false") { continue }
+        for quoted in ["'$plugin'", "\"$plugin\""] {
+            if line.starts_with("id $quoted") || line.starts_with("id($quoted)") || line.starts_with("apply plugin: $quoted") { return true }
+        }
+    }
+    false
+}
+
+/// The class holding the program's `main`, such as `com.shop.Main`. With several, only one with a
+/// usual name is certain enough.
+fn jvm_main_class(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for language in ["java", "kotlin", "scala"] { collect_jvm_mains(std.path.join(dir, "src/main/$language"), "", 0, mut found) }
+    if found.len() == 1 { return .Some(found[0].clone()) }
+    for name in ["Main", "MainKt", "App", "AppKt", "Application", "ApplicationKt", "Server"] {
+        for class in found { if class == name || class.ends_with(".$name") { return .Some(class.clone()) } }
+    }
+    .None
+}
+
+fn collect_jvm_mains(at: str, package: str, depth: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    for e in std.sys.Fs.list(at) ?? [] {
+        if e.kind is .Dir {
+            collect_jvm_mains(std.path.join(at, e.name), "$package${e.name}.", depth + 1, mut found)
+            continue
+        }
+        let stem = e.name.split(".")[0].clone()
+        let text = if e.name.ends_with(".java") || e.name.ends_with(".kt") || e.name.ends_with(".scala") { read(at, e.name) ?? "" } else { "" }
+        if e.name.ends_with(".java") && text.contains("static void main(") { found.push("$package$stem") }
+        // Kotlin puts a file's own functions in a class named after the file.
+        if e.name.ends_with(".kt") && (text.starts_with("fun main(") || text.contains("\nfun main(") || text.contains("\nsuspend fun main(")) {
+            found.push("$package${stem}Kt")
+        }
+        if e.name.ends_with(".scala") {
+            for mark in ["def main(", "extends App", "extends IOApp", "extends ZIOAppDefault", "@main"] {
+                if text.contains(mark) { found.push("$package$stem"); break }
+            }
+        }
+    }
+}
+
+/// Where CMake puts the project's program inside its build folder. A project that chooses its own
+/// place for programs, or builds several, gives nothing.
+fn cmake_program(dir: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    if text.contains("RUNTIME_OUTPUT_DIRECTORY") { return .None }
+    let project = first_argument(text, "project(") ?? ""
+    for folder in ["", "src/"] {
+        let own = if folder.is_empty() { text.clone() } else { read(dir, "src/CMakeLists.txt") ?? "" }
+        let found: Vec<str> = []
+        for raw in own.lines() {
+            let line = raw.trim()
+            if !line.starts_with("add_executable(") { continue }
+            // The name may be on the next line.
+            let name = first_argument(line, "add_executable(") ?? first_argument(own, "add_executable(") ?? ""
+            name = name.replace("$${PROJECT_NAME}", project).replace("$${CMAKE_PROJECT_NAME}", project)
+            if name.is_empty() || name.contains("$$") || std.text.ascii_lower_str(name).contains("test") { continue }
+            found.push(name)
+        }
+        if found.len() == 1 { return .Some("$folder${found[0]}") }
+        for name in found { if name == project { return .Some("$folder$name") } }
+    }
+    .None
+}
+
+/// `shop` for `project(shop VERSION 1.0)`.
+fn first_argument(text: str, call: str) -> Option<str> {
+    let .Ok(at) = (try text.find(call)) else { return .None }
+    let rest = text[at + call.len()..].trim_start()
+    let end: u64 = 0
+    while end < rest.len() && !listed([" ", ")", "\n", "\t", "\r"], rest[end..end + 1]) { end += 1 }
+    let name = rest[..end].clone().replace("\"", "")
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// The first quoted text after `lead`, on the same line or the next ones. Keeps backslashes, so
+/// a command shown to people is never cut short at an escaped quote.
+fn quoted_after(text: str, lead: str) -> Option<str> {
+    let .Ok(at) = (try text.find(lead)) else { return .None }
+    let start = at + lead.len()
+    while start < text.len() && text.byte(start) != '"' && text.byte(start) != '\'' { start += 1 }
+    if start >= text.len() { return .None }
+    let end = start + 1
+    while end < text.len() && text.byte(end) != text.byte(start) { end += if text.byte(end) == '\\' { 2 } else { 1 } }
+    if end >= text.len() || end == start + 1 { .None } else { .Some(text[start + 1..end].clone()) }
+}
+
+/// The source file of the only target in a Crystal `shard.yml`.
+fn crystal_main(text: str) -> Option<str> {
+    let inside = false
+    let found: Vec<str> = []
+    for line in text.lines() {
+        if !line.starts_with(" ") && !line.trim().is_empty() { inside = line.starts_with("targets:") }
+        if inside && line.trim().starts_with("main:") { found.push(line.trim()[5..].trim()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+fn haskell_program(dir: str, names: Vec<str>) -> Option<Plan> needs { std.sys.Fs } {
+    let count: u64 = 0
+    let source: str = ""
+    for n in names {
+        if !n.ends_with(".cabal") { continue }
+        for line in (read(dir, n) ?? "").lines() { if std.text.ascii_lower_str(line).starts_with("executable ") { count += 1; source = n.clone() } }
+    }
+    if source.is_empty() && (read(dir, "package.yaml") ?? "").contains("\nexecutables:") { count = 1; source = "package.yaml" }
+    // With several, both tools refuse to choose.
+    if count != 1 { return .None }
+    single(source, "app", if has(dir, "stack.yaml") || source == "package.yaml" { "stack run" } else { "cabal run" }, dir, .None)
+}
+
+/// Fetches an Elixir project's packages when it has some and none are there.
+fn mix_installs(dir: str) -> Vec<Install> needs { std.sys.Fs } {
+    if has(dir, "deps") || !has(dir, "mix.lock") { return [] }
+    [Install { dir: dir.clone(), missing: "deps folder", command: "mix deps.get", wanted_by: dir.clone() }]
+}
+
+fn dart_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    let .Some(text) = read(dir, "pubspec.yaml") else { return .None }
+    if text.contains("sdk: flutter") {
+        if !has(dir, "lib/main.dart") { return .None }
+        // Without a device named, Flutter asks which one to use, and nobody can answer here.
+        return single("pubspec.yaml", "app", if has(dir, "web") { "flutter run -d chrome" } else { "flutter run" }, dir, .None)
+    }
+    if text.contains("dart_frog:") { return single("pubspec.yaml", "app", "dart_frog dev", dir, .Some(8080)) }
+    let own: str = ""
+    for line in text.lines() { if line.starts_with("name:") { own = line[5..].trim() } }
+    for name in ["server", "main", own] {
+        if !name.is_empty() && has(dir, "bin/$name.dart") { return single("pubspec.yaml", "app", "dart run bin/$name.dart", dir, .None) }
+    }
+    .None
+}
+
+/// A .NET program that isn't a website, in C#, F# or Visual Basic, here or one folder down.
+fn dotnet_console(dir: str, names: Vec<str>) -> Option<Plan> needs { std.sys.Fs } {
+    let here: Vec<str> = []
+    for n in names { if dotnet_runs(dir, n) { here.push(n.clone()) } }
+    if here.len() == 1 { return single(here[0], "app", "dotnet run --project ${shell_quote(here[0])}", dir, .None) }
+    let below: Vec<str> = []
+    for base in ["", "src"] {
+        for name in child_dirs(std.path.join(dir, base)) {
+            let at = if base.is_empty() { name.clone() } else { "$base/$name" }
+            for kind in ["csproj", "fsproj", "vbproj"] { if dotnet_runs(dir, "$at/$name.$kind") { below.push(at.clone()) } }
+        }
+    }
+    if below.len() == 1 { single(below[0], "app", "dotnet run --project ${shell_quote(below[0])}", dir, .None) } else { .None }
+}
+
+fn dotnet_runs(dir: str, file: str) -> bool needs { std.sys.Fs } {
+    if !file.ends_with(".csproj") && !file.ends_with(".fsproj") && !file.ends_with(".vbproj") { return false }
+    let text = read(dir, file) ?? ""
+    text.contains("<OutputType>Exe<") || text.contains("<OutputType>WinExe<") || text.contains("Microsoft.NET.Sdk.Web") || text.contains("Microsoft.NET.Sdk.Worker")
+}
+
+fn deno_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    for file in ["deno.json", "deno.jsonc"] {
+        let .Some(text) = read(dir, file) else { continue }
+        // These files may hold comments, which the JSON reader refuses, so look at the text.
+        let .Ok(at) = (try text.find("\"tasks\"")) else { continue }
+        let tasks = text[at..].clone()
+        for name in ["dev", "start", "serve"] {
+            if quoted_after(tasks, "\"$name\":") is .Some(body) {
+                let s = Service { detail: body, ..one("app", "deno task $name", dir, .None) }
+                return .Some(Plan { source: file.clone(), services: [s] })
+            }
+        }
+    }
+    .None
+}
+
+// Single source files
+
+/// A source file that is a whole program by itself, such as `main.py`. This is the weakest
+/// evidence, for when nothing else in the project says how it starts.
+pub fn program_from_source_file(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    if r_program(dir) is .Some(p) { return .Some(p) }
+    if perl_program(dir) is .Some(p) { return .Some(p) }
+    if javascript_program(dir) is .Some(p) { return .Some(p) }
+
+    let installs: Vec<Install> = []
+    for file in ["main.py", "app.py", "server.py", "bot.py", "run.py", "src/main.py", "app/main.py"] {
+        let .Some(text) = read(dir, file) else { continue }
+        if !python_does_something(text) { continue }
+        let services: Vec<Service> = [one("app", "${python(dir, mut installs)} $file", dir, .None)]
+        return .Some(Plan { source: file.clone(), services, installs })
+    }
+    for file in ["main.rb", "app.rb", "server.rb"] {
+        let .Some(text) = read(dir, file) else { continue }
+        let port: Option<u64> = if text.contains("require 'sinatra'") || text.contains("require \"sinatra\"") { .Some(4567) } else { .None }
+        return single(file, "app", "${bundled(dir)}ruby $file", dir, port)
+    }
+    if read(dir, "main.lua") is .Some(text) {
+        return single("main.lua", "app", if text.contains("love.") { "love ." } else { "lua main.lua" }, dir, .None)
+    }
+    for pair in SOURCE_FILES {
+        let words = pair.split(" ")
+        let file = words[words.len() - 1].clone()
+        if has(dir, file) { return single(file, "app", pair, dir, .None) }
+    }
+    if has(dir, "main.odin") { return single("main.odin", "app", "odin run .", dir, .None) }
+    if has(dir, "Main.kt") {
+        return single("Main.kt", "app", "mkdir -p build && kotlinc Main.kt -include-runtime -d build/main.jar && java -jar build/main.jar", dir, .None)
+    }
+    c_program(dir)
+}
+
+/// Commands that run one source file, which is each command's last word.
+const SOURCE_FILES: [str; 27] = [
+    "go run main.go", "java Main.java", "java src/Main.java", "php main.php", "julia --project=. main.jl", "swift main.swift",
+    "elixir main.exs", "kotlin main.main.kts", "scala-cli run Main.scala", "scala-cli run main.scala", "groovy main.groovy",
+    "dart run main.dart", "crystal run main.cr", "nim r main.nim", "zig run main.zig", "v run main.v", "runghc Main.hs",
+    "ocaml main.ml", "racket main.rkt", "clojure -M main.clj", "dotnet fsi main.fsx", "janet main.janet", "raku main.raku",
+    "tclsh main.tcl", "bash run.sh", "bash dev.sh", "bash main.sh",
+]
+
+/// Whether running this Python file does more than define things for other files to use.
+fn python_does_something(text: str) -> bool {
+    for line in text.lines() {
+        for start in ["if __name__", "for ", "while ", "with ", "await "] { if line.starts_with(start) { return true } }
+        // A call at the left edge, such as `main()` or `app.run(port=80)`.
+        let paren = line.find("(") ?? 0
+        if paren == 0 { continue }
+        let name = line[..paren].clone().replace(".", "_")
+        if is_env_name(name) { return true }
+    }
+    false
+}
+
+fn bundled(dir: str) -> str needs { std.sys.Fs } { if has(dir, "Gemfile") { "bundle exec " } else { "" } }
+
+fn javascript_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    let bun = has(dir, "bun.lock") || has(dir, "bun.lockb")
+    for stem in ["server", "app", "main", "index", "src/server", "src/main", "src/index"] {
+        for kind in ["ts", "js", "mjs"] {
+            let file = "$stem.$kind"
+            let .Some(text) = read(dir, file) else { continue }
+            // Many of these are libraries, or scripts for a web page. A server says so.
+            let serves = false
+            for mark in [".listen(", "Bun.serve(", "Deno.serve(", "createServer(", "serve("] { if text.contains(mark) { serves = true } }
+            if !serves { continue }
+            let run = if text.contains("Deno.") { "deno run -A $file" } else if bun || text.contains("Bun.") { "bun $file" } else if kind == "ts" { "npx tsx $file" } else { "node $file" }
+            let installs: Vec<Install> = []
+            if read(dir, "package.json") is .Some(own) {
+                if (try std.json.Value.parse(own)) is .Ok(doc) {
+                    let tool = package_manager(doc, dir)
+                    if lacks_packages(doc, dir) { installs.push(Install { dir: dir.clone(), command: "$tool install", wanted_by: dir.clone() }) }
+                }
+            }
+            return .Some(Plan { source: file, services: [Service { node: true, ..one("app", run, dir, .None) }], installs })
+        }
+    }
+    .None
+}
+
+fn r_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    if (read(dir, "app.R") ?? "").contains("shinyApp(") || (has(dir, "ui.R") && has(dir, "server.R")) {
+        return single(if has(dir, "app.R") { "app.R" } else { "server.R" }, "app", "Rscript -e 'shiny::runApp(port = 3838)'", dir, .Some(3838))
+    }
+    if has(dir, "plumber.R") {
+        return single("plumber.R", "app", "Rscript -e 'plumber::pr_run(plumber::pr(\"plumber.R\"), port = 8000)'", dir, .Some(8000))
+    }
+    for file in ["main.R", "app.R"] { if has(dir, file) { return single(file, "app", "Rscript $file", dir, .None) } }
+    .None
+}
+
+fn perl_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    if has(dir, "app.psgi") { return single("app.psgi", "app", "plackup app.psgi", dir, .Some(5000)) }
+    for file in ["app.pl", "main.pl", "server.pl"] {
+        let .Some(text) = read(dir, file) else { continue }
+        if text.contains("use Mojolicious::Lite") { return single(file, "app", "morbo $file", dir, .Some(3000)) }
+        // Prolog uses the same ending.
+        if text.contains(":- ") { return single(file, "app", "swipl $file", dir, .None) }
+        return single(file, "app", "perl $file", dir, .None)
+    }
+    .None
+}
+
+/// A C or C++ program small enough to need no build file: every source file is in one folder, and
+/// one of them has `main`.
+fn c_program(dir: str) -> Option<Plan> needs { std.sys.Fs } {
+    for file in ["Makefile", "makefile", "GNUmakefile", "CMakeLists.txt", "meson.build", "configure", "configure.ac"] { if has(dir, file) { return .None } }
+    for folder in ["", "src/"] {
+        let c: u64 = 0
+        let cpp: Vec<str> = []
+        let mains: Vec<str> = []
+        for e in std.sys.Fs.list(std.path.join(dir, folder)) ?? [] {
+            let kind = if e.name.ends_with(".c") { "c" } else if e.name.ends_with(".cpp") { "cpp" } else if e.name.ends_with(".cc") { "cc" } else { continue }
+            if kind == "c" { c += 1 } else if !listed(cpp, kind) { cpp.push(kind.clone()) }
+            for line in (read(dir, "$folder${e.name}") ?? "").lines() {
+                if line.starts_with("int main(") || line.starts_with("int main (") || line.starts_with("auto main(") { mains.push("$folder${e.name}"); break }
+            }
+        }
+        if mains.len() != 1 { continue }
+        let include = if has(dir, "include") { " -Iinclude" } else { "" }
+        // Mixing the two languages takes a real build file.
+        if c > 0 && cpp.len() == 0 { return single(mains[0], "app", "mkdir -p build && cc $folder*.c$include -lm -o build/app && ./build/app", dir, .None) }
+        if c == 0 && cpp.len() == 1 {
+            return single(mains[0], "app", "mkdir -p build && c++ -std=c++17 $folder*.${cpp[0]}$include -o build/app && ./build/app", dir, .None)
+        }
+    }
+    .None
+}
+
+/// `text` as one shell word. Names found in a project can hold spaces and other special characters.
+fn shell_quote(text: str) -> str {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' && c != '/' && c != '+' { return "'${text.replace("'", "'\\''")}'" }
+    }
+    text.clone()
+}
