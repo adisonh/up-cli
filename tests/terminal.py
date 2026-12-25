@@ -355,7 +355,13 @@ def case_databases_port_taken():
 
 def case_missing_tool():
     dir = project("tool", {"go.mod": "", "main.go": "package main\n\nfunc main() {}\n"})
-    up = Up(dir, "--yes", path="/usr/bin:/bin")
+    # Some computers have Go in /usr/bin, so this offers everything there except Go.
+    tools = ROOT / "no-go"
+    tools.mkdir()
+    for tool in [t for d in ("/usr/bin", "/bin") for t in Path(d).iterdir()]:
+        if tool.name not in ("go", "brew") and not (tools / tool.name).is_symlink():
+            (tools / tool.name).symlink_to(tool)
+    up = Up(dir, "--yes", path=str(tools))
     up.expect("needs Go, which isn't installed")
     up.expect("https://go.dev/dl")
     assert up.end() == 1 and "starting" not in up.out
@@ -529,9 +535,15 @@ def case_foreground():
 def case_long_log():
     dir = project("long", {"up.toml": toml(x="i=0; while [ $i -lt 400 ]; do printf 'line-%s-%030000d\\n' $i 0; i=$((i+1)); done; echo all-done")})
     up = Up(dir, "-y")
-    out = up.expect("all-done", 30)
-    seen = [int(n) for n in re.findall(r"line-(\d+)-", out)]
-    assert seen == sorted(set(seen)) and (len(seen) == 400 or "too fast to show" in out), len(seen)
+    time.sleep(1.5)  # a slow terminal, so the log is replaced faster than it is shown
+    out, end = bytearray(), time.time() + 40
+    while b"all-done" not in out[-200:]:
+        assert time.time() < end and select.select([up.fd], [], [], 20)[0], out[-200:]
+        out += os.read(up.fd, 65536)
+    seen = [int(n) for n in re.findall(rb"line-(\d+)-", out)]
+    assert seen == sorted(set(seen)), "lines out of order or repeated"
+    assert len(seen) == 400 or b"too fast to show" in out, f"{400 - len(seen)} lines lost without saying so"
+    print("long_log: saw", len(seen), "of 400", file=sys.stderr)
     assert up.end() == 0
     logs = sorted((ROOT / "long-state/up").glob("*.log*"))
     assert sum(l.stat().st_size for l in logs) < 11 << 20 and all(l.stat().st_mode & 0o77 == 0 for l in logs)
