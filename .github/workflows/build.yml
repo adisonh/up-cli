@@ -36,14 +36,16 @@ jobs:
       - name: Get Linux tools
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -qy clang lld lsof
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build -o ./up --opt s --lto full
+        id: built
       - run: tests/e2e.sh
       - run: python3 tests/terminal.py
-        if: success() || failure()
+        if: always() && steps.built.outcome == 'success'
       - run: tests/install.sh
-        if: success() || failure()
+        if: always() && steps.built.outcome == 'success'
       - run: mkdir dist && tar -czf dist/up-${{ matrix.system }}.tar.gz up
       - name: Build for Intel Macs
         if: runner.os == 'macOS'
@@ -80,7 +82,7 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}" }
         run: |
           cd dist && ls
-          test "$(ls ./*.tar.gz | wc -l)" -eq 4
+          set -- ./*.tar.gz && test $# -eq 4
           tar -xzf up-linux-x86_64.tar.gz -O up > ../up && chmod +x ../up
           test "$(../up --version)" = "up ${TAG#v}" || { echo "the tag doesn't match up's own version"; exit 1; }
           sha256sum -- *.tar.gz > SHA256SUMS

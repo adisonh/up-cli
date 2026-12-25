@@ -13,13 +13,11 @@ up --list          # what would start, without starting it
 
 ## Install
 
-There's no ready-made download yet. Install [Blood](https://github.com/anomalyco/blood) 0.0.22, then build it:
-
 ```sh
-git clone https://github.com/adisonh/up-cli.git && cd up-cli
-blood build -o ./up --opt s --lto full
-mkdir -p ~/.local/bin && cp up ~/.local/bin/    # or any folder on your PATH
+curl -fsSL https://raw.githubusercontent.com/adisonh/up-cli/main/install.sh | sh
 ```
+
+For Macs with macOS 15 or newer, and for Linux. It downloads one program to `~/.local/bin`, checks it, and says what to do if that folder isn't on your PATH. Run it again to update. To uninstall, run `up stop --all`, then delete `~/.local/bin/up` and `~/.local/state/up`.
 
 ## The first run
 
@@ -113,8 +111,9 @@ restart = false   # optional, defaults to true
 Needs [Blood](https://github.com/anomalyco/blood) 0.0.22.
 
 ```sh
+blood pkg fetch    # once
 blood check && blood test
-blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py
+blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py && tests/install.sh
 ```
 
 ## License

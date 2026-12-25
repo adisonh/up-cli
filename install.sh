@@ -55,6 +55,7 @@ main() {
   elif [ -n "$found" ]; then
     say "Another \`up\` comes first on your PATH: $found. Put $dir before it, or run $dir/up."
   else
+    # shellcheck disable=SC2088 # the ~ is for the person to read
     case ${SHELL:-} in
       */zsh) rc="~/.zshrc" ;;
       */bash) if [ "$(uname -s)" = Darwin ]; then rc="~/.bash_profile"; else rc="~/.bashrc"; fi ;;
