@@ -7,6 +7,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -15,9 +18,9 @@ jobs:
       matrix:
         include:
           - { system: macos-arm64, runner: macos-15, blood: macos-arm64, sha: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 }
-          # Older Linux versions, because a program built on one also runs on newer ones.
-          - { system: linux-x86_64, runner: ubuntu-22.04, blood: linux-x86_64, sha: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b }
-          - { system: linux-arm64, runner: ubuntu-22.04-arm, blood: linux-arm64, sha: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 }
+          # Blood needs Clang 16 or newer, which Ubuntu 22.04 does not have.
+          - { system: linux-x86_64, runner: ubuntu-24.04, blood: linux-x86_64, sha: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm, blood: linux-arm64, sha: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -46,6 +49,11 @@ jobs:
         if: always() && steps.built.outcome == 'success'
       - run: tests/install.sh
         if: always() && steps.built.outcome == 'success'
+      - name: Runs on older Linux versions
+        if: runner.os == 'Linux'
+        run: |
+          objdump -T up | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -3
+          for image in ubuntu:22.04 debian:12; do docker run --rm -v "$PWD/up:/up:ro" "$image" /up --version; done
       - run: mkdir dist && tar -czf dist/up-${{ matrix.system }}.tar.gz up
       - name: Build for Intel Macs
         if: runner.os == 'macOS'
