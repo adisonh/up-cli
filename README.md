@@ -17,7 +17,7 @@ up --list          # what would start, without starting it
 curl -fsSL https://raw.githubusercontent.com/adisonh/up-cli/main/install.sh | sh
 ```
 
-For Macs with macOS 15 or newer, and for Linux. It downloads one program to `~/.local/bin`, checks it, and says what to do if that folder isn't on your PATH. Run it again to update. To uninstall, run `up stop --all`, then delete `~/.local/bin/up` and `~/.local/state/up`.
+For Apple Silicon Macs with macOS 15 or newer, and for Linux. Intel Macs don't work yet. It downloads one program to `~/.local/bin`, checks it, and says what to do if that folder isn't on your PATH. Run it again to update. To uninstall, run `up stop --all`, then delete `~/.local/bin/up` and `~/.local/state/up`.
 
 ## The first run
 
@@ -102,7 +102,6 @@ restart = false   # optional, defaults to true
 - Programs get 5 seconds to stop. A second `up stop` kills them at once.
 - Programs can't read what you type, so their own keys, like Vite's `h`, don't work. Ctrl-Z is off while `up` runs.
 - Naming who holds a port needs `lsof`, which macOS includes.
-- Tested on macOS only.
 - Recent output is kept in `~/.local/state/up`, readable only by you, up to about 8 MB per project.
 - Projects don't start again by themselves after a restart of the computer.
 

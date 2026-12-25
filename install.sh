@@ -15,9 +15,10 @@ main() {
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) system=macos-arm64 ;;
     Darwin-x86_64)
-      system=macos-x86_64
-      # An Apple Silicon Mac says x86_64 to a terminal that runs under Rosetta.
-      [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" != 1 ] || system=macos-arm64 ;;
+      # An Apple Silicon Mac says x86_64 to a terminal that runs under Rosetta. On real Intel Macs,
+      # Blood 0.0.22 builds programs that can't tell folders from files.
+      [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ] || die "up doesn't work on Intel Macs yet"
+      system=macos-arm64 ;;
     Linux-x86_64) system=linux-x86_64 ;;
     Linux-aarch64 | Linux-arm64) system=linux-arm64 ;;
     *) die "there is no download for $(uname -s) $(uname -m) yet. You can build it yourself: https://github.com/adisonh/up-cli" ;;

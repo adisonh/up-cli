@@ -6,7 +6,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/up-install.XXXXXX"); trap 'kill $server 2>/dev/nu
 fail=0; ok() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; cat "$T/out"; fail=1; fi; }
 mkdir "$T/release" "$T/home"
 cp "$UP" "$T/release/up"
-(cd "$T/release" && for s in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64; do tar -czf up-$s.tar.gz up; done
+(cd "$T/release" && for s in macos-arm64 linux-x86_64 linux-arm64; do tar -czf up-$s.tar.gz up; done
  if command -v sha256sum >/dev/null; then sha256sum *.gz; else shasum -a 256 *.gz; fi > SHA256SUMS)
 port=$((20000 + $$ % 20000))
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$T/release" >/dev/null 2>&1 & server=$!
