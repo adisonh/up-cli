@@ -86,13 +86,26 @@ The first match wins:
 1. `up.toml`
 2. `Procfile.dev`, `bin/dev`
 3. A server and a website, together when a project has both:
-   - Django, Flask, FastAPI, Streamlit, Gradio, Laravel, Rails, Phoenix, Spring Boot, Quarkus, .NET, Rust and Go
+   - Django, Flask, FastAPI, Starlette, Litestar, Quart, Sanic, Streamlit, Gradio, Laravel, Symfony and other PHP sites, Rails, Rack, Jekyll, Phoenix, Spring Boot, Quarkus, .NET, Rust and Go
    - `package.json`: `dev`, else `start` or `serve`, using npm, pnpm, yarn or bun. A `dev` that uses `concurrently` or `run-p` is split into its parts. Names like `frontend:dev` run beside it, but not jobs like `db:migrate:dev`.
 4. `Procfile`, Blood, Swift, `make dev`, `just dev`, Docker Compose
-5. The same checks one folder down, so `frontend/` and `backend/` start together
-6. A lone `index.html`, served on port 8000
+5. A language's own build file, when it describes a program and not a library. See below.
+6. The same checks one folder down, so `frontend/` and `backend/` start together
+7. A lone `index.html`, served on port 8000
+8. `make run`, `just run` or a Taskfile, also with `serve` or `start` as the name
+9. A single source file, such as `main.py`, `Main.java` or `main.c`
 
-It guesses. On 67 well-known open-source projects it hadn't been tuned for, it was right a bit more than half the time, so check `up --list` first. 
+It guesses. On 67 well-known open-source projects it hadn't been tuned for, it was right a bit more than half the time, so check `up --list` first.
+
+### Languages
+
+| | Languages |
+|---|---|
+| Build file or source file | C, C++, Clojure, Crystal, Dart, .NET (C#, F#), Elixir, Go, Haskell, Java, JavaScript, Kotlin, Nim, OCaml, Scala, Swift, TypeScript, V, Zig |
+| Build file only | Ada, Blood, D, Elm, Flutter, Fortran, Gleam, Rust, Visual Basic |
+| Source file only | Bash, Groovy, Janet, Julia, Lua, Odin, Perl, PHP, Prolog, Python, R, Racket, Raku, Ruby, Tcl |
+
+A source file counts when it has a usual name, such as `main`, `app` or `server`. JavaScript and TypeScript files must also start a server, because many `index.js` files are libraries. For anything else, write an `up.toml`.
 
 ## When it guesses wrong
 
@@ -110,7 +123,7 @@ restart = false   # optional, defaults to true
 
 - A crash restarts after 1, 2, 4, 8, then 16 seconds. If it crashes quickly again after that, `up` gives up on it. It doesn't retry a taken port or a missing command.
 - Programs get 5 seconds to stop. A second `up stop` kills them at once.
-- Programs can't read what you type, so their own keys, like Vite's `h`, don't work. Ctrl-Z is off while `up` runs.
+- Programs can't read what you type, so their own keys, like Vite's `h`, don't work, and neither do programs that ask questions. Ctrl-Z is off while `up` runs.
 - Naming who holds a port needs `lsof`, which macOS includes.
 - Recent output is kept in `~/.local/state/up`, readable only by you, up to about 8 MB per project.
 - Projects don't start again by themselves after a restart of the computer.
@@ -128,7 +141,7 @@ blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal
 | Folder | What's in it |
 |---|---|
 | `src` | The command itself, its options and its output |
-| `src/detect` | Works out how a project starts |
+| `src/detect` | Works out how a project starts: `frameworks.blood` for servers, `languages.blood` for plain programs |
 | `src/setup` | Trust, `.env` files, installs, tools and databases |
 | `src/run` | Runs programs in the background, shows them and stops them |
 | `tests` | Unit tests (`*_tests.blood`), and tests that run the built `up` |

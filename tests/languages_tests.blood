@@ -1,0 +1,93 @@
+namespace up
+
+/// What `up` runs for a project holding just these files.
+fn runs_for(files: [(str, str)]) -> str fails { std.sys.IoError, PlanError } {
+    provide { std.sys.MemFs } {
+        for f in files { put("/p/${f.0}", f.1)? }
+        runs(plan_for("/p")?)
+    }
+}
+
+test "build files of many languages" {
+    assert runs_for([("pom.xml", "<project/>"), ("src/main/java/com/example/Hi.java", "public static void main(String[] a)")])? == "mvn compile exec:java -Dexec.mainClass=com.example.Hi"
+    assert runs_for([("pom.xml", "<project/>"), ("src/main/kotlin/Hi.kt", "fun main() {}")])? == "mvn compile exec:java -Dexec.mainClass=HiKt"
+    assert runs_for([("build.gradle.kts", "plugins {\n    application\n}\n"), ("gradlew", "")])? == "./gradlew run"
+    assert runs_for([("settings.gradle", ""), ("app/build.gradle", "plugins {\n    id 'application'\n}\n")])? == "gradle :app:run"
+    assert runs_for([("build.sbt", ""), ("src/main/scala/Main.scala", "object Main extends App")])? == "sbt run"
+    assert runs_for([("deps.edn", "{:aliases {:test {:exec-fn t} :run {:main-opts [\"-m\" \"x\"]}}}")])? == "clojure -M:run"
+    assert runs_for([("CMakeLists.txt", "project(shop CXX)\nadd_executable($${PROJECT_NAME} main.cpp)\nadd_executable(shop_test t.cpp)\n")])? == "cmake -S . -B build && cmake --build build && ./build/shop"
+    assert runs_for([("meson.build", "project('a', 'c')\nexecutable('hi', 'main.c')\n")])? == "meson setup build && meson compile -C build && ./build/hi"
+    assert runs_for([("build.zig", "const run_step = b.step(\"run\", \"Run\");")])? == "zig build run"
+    assert runs_for([("dub.json", "{}"), ("source/app.d", "")])? == "dub run"
+    assert runs_for([("shard.yml", "name: x\ntargets:\n  x:\n    main: src/x.cr\n")])? == "crystal run src/x.cr"
+    assert runs_for([("gleam.toml", "name = \"x\"\n"), ("src/x.gleam", "pub fn main() {}")])? == "gleam run"
+    assert runs_for([("dune-project", ""), ("bin/main.ml", "")])? == "dune exec ./bin/main.exe"
+    assert runs_for([("x.cabal", "name: x\nexecutable x\n")])? == "cabal run"
+    assert runs_for([("x.nimble", "version = \"1\"\nbin = @[\"x\"]\n")])? == "nimble run"
+    assert runs_for([("mix.exs", "mod: {X.Application, []}")])? == "mix run --no-halt"
+    assert runs_for([("pubspec.yaml", "name: x\n"), ("bin/x.dart", "")])? == "dart run bin/x.dart"
+    assert runs_for([("My App.fsproj", "<OutputType>Exe</OutputType>")])? == "dotnet run --project 'My App.fsproj'"
+}
+
+test "libraries aren't started" {
+    for files in [
+        [("pom.xml", "<project/>"), ("src/main/java/Lib.java", "class Lib {}")],
+        [("build.gradle", "plugins {\n id 'com.android.application'\n}"), ("x", "")],
+        [("build.gradle", "plugins {\n id 'application' apply false\n}"), ("x", "")],
+        [("CMakeLists.txt", "add_library(x x.c)"), ("x.c", "int f(void) {}")],
+        [("package.json", "{\"main\":\"index.js\"}"), ("index.js", "module.exports = 1")],
+        [("main.py", "import os\nLIMIT = int('3')\ndef f():\n    pass\n"), ("x", "")],
+        [("Makefile", "all:\n\tcc main.c\n"), ("main.c", "int main(void) {}")],
+    ] {
+        provide { std.sys.MemFs } {
+            for f in files { put("/p/${f.0}", f.1)? }
+            assert (try plan_for("/p")) is .Err(.Nothing { .. })
+        }
+    }
+}
+
+test "single source files" {
+    assert runs_for([("main.py", "def main():\n    pass\n\nif __name__ == '__main__':\n    main()\n")])? == "python3 main.py"
+    assert runs_for([("app.rb", "require 'sinatra'\n"), ("Gemfile", "")])? == "bundle exec ruby app.rb"
+    assert runs_for([("main.c", "int main(void) { return 0; }"), ("util.c", "")])? == "mkdir -p build && cc *.c -lm -o build/app && ./build/app"
+    assert runs_for([("src/main.cpp", "int main() {}"), ("include/a.h", "")])? == "mkdir -p build && c++ -std=c++17 src/*.cpp -Iinclude -o build/app && ./build/app"
+    assert runs_for([("Main.java", "")])? == "java Main.java"
+    assert runs_for([("main.go", "")])? == "go run main.go"
+    assert runs_for([("app.R", "shinyApp(ui, server)")])? == "Rscript -e 'shiny::runApp(port = 3838)'"
+    assert runs_for([("app.pl", "use Mojolicious::Lite;")])? == "morbo app.pl"
+    assert runs_for([("main.lua", "print(1)")])? == "lua main.lua"
+    assert runs_for([("index.js", "http.createServer(f).listen(1)")])? == "node index.js"
+    assert runs_for([("index.ts", "Bun.serve({})")])? == "bun index.ts"
+    // Beside a web page, a script is more likely a helper than the program.
+    assert runs_for([("index.html", ""), ("main.py", "main()")])? == "python3 -m http.server 8000"
+}
+
+test "web frameworks in Ruby, PHP and Python" {
+    assert runs_for([("config.ru", ""), ("Gemfile", "gem 'puma'")])? == "bundle exec puma -p 9292"
+    assert runs_for([("public/index.php", "")])? == "php -S localhost:8000 -t public"
+    assert runs_for([("main.py", "app = Litestar([])\n")])? == "python3 -m uvicorn main:app --reload"
+}
+
+test "a run task beats the language's own command, and a website joins it" {
+    let zig = ("build.zig", "b.step(\"run\", \"\")")
+    assert runs_for([zig.clone(), ("Makefile", "run:\n\tzig build run -- serve\n")])? == "make run"
+    assert runs_for([zig.clone(), ("web/package.json", "{\"scripts\":{\"dev\":\"vite\"}}")])? == "zig build run | npm run dev"
+    assert runs_for([("Taskfile.yml", "version: 3\ntasks:\n  dev:\n    cmd: x\n")])? == "task dev"
+}
+
+test "a backend in any language starts beside its website" {
+    let site = ("frontend/package.json", "{\"scripts\":{\"dev\":\"vite\"}}")
+    assert runs_for([("backend/dune-project", ""), ("backend/bin/main.ml", ""), site.clone()])? == "dune exec ./bin/main.exe | npm run dev"
+    assert runs_for([("backend/server.py", "serve()"), site.clone()])? == "python3 server.py | npm run dev"
+    // Tools beside the app stay out.
+    assert runs_for([site.clone(), ("tools/main.py", "go()")])? == "npm run dev"
+}
+
+test "a Deno task is shown in full, even with comments in its file" {
+    provide { std.sys.MemFs } {
+        put("/p/deno.jsonc", "{\n // x\n \"tasks\": { \"dev\": \"echo 'a' \\\"b\\\" and more\" }\n}")?
+        let p = plan_for("/p")?
+        assert runs(p) == "deno task dev"
+        assert p.services[0].detail == "echo 'a' \\\"b\\\" and more"
+    }
+}

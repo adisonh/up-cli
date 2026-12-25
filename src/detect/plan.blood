@@ -69,6 +69,13 @@ pub fn plan_for(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
 
 fn find_programs(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
     if detect(dir)? is .Some(found) { return found.clone() }
+    if program_from_build_file(dir) is .Some(found) {
+        // The project's own way to run it, when it has one, knows about steps the language doesn't.
+        let main = program_from_run_task(dir) ?? found.clone()
+        let sources: Vec<str> = [main.source.clone()]
+        add_other_half(dir, true, mut main.services, mut sources, mut main.installs)?
+        return Plan { source: std.text.join(sources, " and "), ..main }
+    }
     let services: Vec<Service> = []
     let sources: Vec<str> = []
     let installs: Vec<Install> = []
@@ -82,7 +89,10 @@ fn find_programs(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
     for name in child_dirs(dir) {
         if strict && !is_part_folder(name, std.path.file_name(dir) ?? "") { continue }
         // A static page in a subfolder is more likely a template than a site to serve.
-        let .Some(sub) = detect_program(std.path.join(dir, name))? else { continue }
+        let at = std.path.join(dir, name)
+        let known = detect_program(at)?
+        if known.is_none() { known = program_in_part_folder(at, name) }
+        let .Some(sub) = known else { continue }
         // Beside programs that run by themselves, a Docker setup is usually another way to run them.
         if sub.services[0].run == "docker compose up" { docker.push(under(sub, name)); continue }
         let part = under(sub, name)
@@ -101,7 +111,17 @@ fn find_programs(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
     if has(dir, "index.html") {
         return Plan { source: "index.html", services: [one("site", "python3 -m http.server 8000", dir, .Some(8000))] }
     }
+    if program_from_run_task(dir) is .Some(found) { return found.clone() }
+    if program_from_source_file(dir) is .Some(found) { return found.clone() }
     fail .Nothing { dir: dir.clone() }
+}
+
+/// A program known only by its language, in a folder named like a part of an app. Elsewhere, such
+/// files are usually tools and samples.
+fn program_in_part_folder(at: str, name: str) -> Option<Plan> needs { std.sys.Fs } {
+    if !listed(PART_NAMES, name) { return .None }
+    if program_from_build_file(at) is .Some(p) { return .Some(p) }
+    if listed(["backend", "server", "api", "worker"], name) { program_from_source_file(at) } else { .None }
 }
 
 /// Whether two folders want one port. They are then versions of one program, not parts of an app.
