@@ -13,13 +13,11 @@ up --list          # what would start, without starting it
 
 ## Install
 
-There's no ready-made download yet. Install [Blood](https://github.com/anomalyco/blood) 0.0.22, then build it:
-
 ```sh
-git clone https://github.com/adisonh/up-cli.git && cd up-cli
-blood build -o ./up --opt s --lto full
-mkdir -p ~/.local/bin && cp up ~/.local/bin/    # or any folder on your PATH
+curl -fsSL https://raw.githubusercontent.com/adisonh/up-cli/main/install.sh | sh
 ```
+
+For Apple Silicon Macs with macOS 15 or newer, and for Linux. Intel Macs don't work yet. It downloads one program to `~/.local/bin`, checks it, and says what to do if that folder isn't on your PATH. Run it again to update. To uninstall, run `up stop --all`, then delete `~/.local/bin/up` and `~/.local/state/up`.
 
 ## The first run
 
@@ -104,7 +102,6 @@ restart = false   # optional, defaults to true
 - Programs get 5 seconds to stop. A second `up stop` kills them at once.
 - Programs can't read what you type, so their own keys, like Vite's `h`, don't work. Ctrl-Z is off while `up` runs.
 - Naming who holds a port needs `lsof`, which macOS includes.
-- Tested on macOS only.
 - Recent output is kept in `~/.local/state/up`, readable only by you, up to about 8 MB per project.
 - Projects don't start again by themselves after a restart of the computer.
 
@@ -113,9 +110,18 @@ restart = false   # optional, defaults to true
 Needs [Blood](https://github.com/anomalyco/blood) 0.0.22.
 
 ```sh
+blood pkg fetch    # once
 blood check && blood test
-blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py
+blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py && tests/install.sh
 ```
+
+| Folder | What's in it |
+|---|---|
+| `src` | The command itself, its options and its output |
+| `src/detect` | Works out how a project starts |
+| `src/setup` | Trust, `.env` files, installs, tools and databases |
+| `src/run` | Runs programs in the background, shows them and stops them |
+| `tests` | Unit tests (`*_tests.blood`), and tests that run the built `up` |
 
 ## License
 

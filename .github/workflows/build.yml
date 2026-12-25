@@ -1,0 +1,95 @@
+# Tests every push on Linux and macOS. Pushing a tag like v0.1.0 also publishes a release.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: macos-arm64, runner: macos-15, blood: macos-arm64, sha: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 }
+          # Blood needs Clang 16 or newer, which Ubuntu 22.04 does not have.
+          - { system: linux-x86_64, runner: ubuntu-24.04, blood: linux-x86_64, cpu: x86-64, old: qemu-x86_64 -cpu Nehalem, sha: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm, blood: linux-arm64, cpu: -march=armv8-a, old: qemu-aarch64 -cpu cortex-a72, sha: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Get Blood
+        env: { SYSTEM: "${{ matrix.blood }}", SHA: "${{ matrix.sha }}" }
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tgz" "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-$SYSTEM.tar.gz"
+          echo "$SHA  $RUNNER_TEMP/blood.tgz" | shasum -a 256 -c
+          mkdir -p "$HOME/.blood/toolchains/v0.0.22" "$HOME/.blood/bin"
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$HOME/.blood/toolchains/v0.0.22"
+          ln -s toolchains/v0.0.22 "$HOME/.blood/default"
+          ln -s ../default/blood "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Get Linux tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy clang lld lsof qemu-user
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood build -o ./up --opt s --lto full
+        id: built
+        # Otherwise it needs a Linux from about 2023 or later, and a processor with AVX2 (or, on
+        # ARM, one newer than a Raspberry Pi 4's). Empty means Blood's own choice, for Macs.
+        env: { BLOOD_NO_RELR: "1", BLOOD_CPU: "${{ matrix.cpu }}" }
+      - run: tests/e2e.sh
+      - run: python3 tests/terminal.py
+        if: always() && steps.built.outcome == 'success'
+      - run: tests/install.sh
+        if: always() && steps.built.outcome == 'success'
+      - name: Runs on older Linux versions
+        if: runner.os == 'Linux'
+        run: |
+          objdump -T up | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -3
+          for image in ubuntu:22.04 debian:12; do docker run --rm -v "$PWD/up:/up:ro" "$image" /up --version; done
+      - name: Runs on older processors
+        if: runner.os == 'Linux'
+        run: |
+          ${{ matrix.old }} ./up --version
+          mkdir "$RUNNER_TEMP/old" && echo '{"scripts":{"dev":"echo hi"}}' > "$RUNNER_TEMP/old/package.json"
+          ${{ matrix.old }} ./up --list "$RUNNER_TEMP/old"
+      - run: mkdir dist && tar -czf dist/up-${{ matrix.system }}.tar.gz up
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.system }}", path: dist/, if-no-files-found: error }
+
+  # One check with a steady name, for branch rules to require.
+  all-tests-passed:
+    if: always()
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: dist, merge-multiple: true }
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}" }
+        run: |
+          cd dist && ls
+          set -- ./*.tar.gz && test $# -eq 3
+          tar -xzf up-linux-x86_64.tar.gz -O up > ../up && chmod +x ../up
+          test "$(../up --version)" = "up ${TAG#v}" || { echo "the tag doesn't match up's own version"; exit 1; }
+          sha256sum -- *.tar.gz > SHA256SUMS
+          gh release create "$TAG" -R "$REPO" --verify-tag --generate-notes --title "up ${TAG#v}" ./*.tar.gz SHA256SUMS

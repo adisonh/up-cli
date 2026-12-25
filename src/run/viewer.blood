@@ -9,6 +9,8 @@ const MISSED_MAX: u64 = 65536
 
 const READ_MAX: u64 = 1 << 20
 
+const TOO_FAST: str = "up │ some output came too fast to show\n"
+
 struct View {
     dir: str
     color: bool
@@ -16,8 +18,7 @@ struct View {
     only: str = ""
     out: std.bytes.Bytes
     missed: std.bytes.Bytes
-    /// Which log file is being read, and how far.
-    inode: u64 = 0
+    /// How far into the log it has read.
     at: u64 = 0
 }
 
@@ -73,9 +74,17 @@ pub fn view(dir: str, back: bool, color: bool, cwd: str) -> u8
 {
     std.sys.Process.ignore_sigpipe()
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    // Kept open while it's being read, so the system can't give its id to a newer log. Opened
+    // before the keys, which can take long enough on a busy computer to miss the first lines.
+    let log: Option<std.os.Fd> = open_log(dir)
     let saved = open_keys()
     let v = View { dir: dir.clone(), color, out: std.bytes.Bytes.new(), missed: std.bytes.Bytes.new() }
-    if back { say(mut v, "${title_of(dir)} is already running"); skip_to_recent(mut v) }
+    if back {
+        say(mut v, "${title_of(dir)} is already running")
+        skip_to_recent(mut v, log)
+    } else if inode_at("${memory_file(dir, "log")}.old") != 0 {
+        say(mut v, "some output came too fast to show")
+    }
     if !saved.is_empty() { say(mut v, view_help(dir)) }
 
     let input = std.bytes.Bytes.new()
@@ -91,7 +100,7 @@ pub fn view(dir: str, back: bool, color: bool, cwd: str) -> u8
         input.clear()
         // Checked before reading, so nothing written just before the end is missed.
         let alive = running(dir).is_some()
-        let got = read_log(mut v, mut input)
+        let got = read_log(mut v, mut log, mut input)
         split_lines(mut partial, input.view_of()) { line, _ => show_line(mut v, line) }
         if v.out.len() > 0 {
             if (try std.sys.Stdio.write_out(v.out.view_of())).is_err() { left = true }
@@ -102,6 +111,7 @@ pub fn view(dir: str, back: bool, color: bool, cwd: str) -> u8
         if !ended && (std.sys.Signals.wait(signals, .Some(pause)) ?? .None).is_some() { left = true }
     }
     close_keys(saved)
+    if move log is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     std.sys.SignalWatcher.close(move signals)?
     if ended { return ((read_record(dir) ?? Record { dir: "", pid: 0, started: 0 }).exit ?? 1).to_u8() }
     // `up stop` alone is enough from inside the project.
@@ -226,50 +236,42 @@ fn reveal(mut v: View, only: str) {
 
 // The log
 
+fn open_log(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
+    try { .Some(std.sys.Fs.open(memory_file(dir, "log"), .Read)?) } catch { _ => .None }
+}
+
 /// Starts near the end, at the beginning of a line.
-fn skip_to_recent(mut v: View) needs { std.sys.Fs, std.sys.Env } {
+fn skip_to_recent(mut v: View, log: Option<std.os.Fd>) needs { std.sys.Fs } {
     let start = std.bytes.Bytes.new()
-    try {
-        let fd = std.sys.Fs.open(memory_file(v.dir, "log"), .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let size = std.sys.Fs.size(fd)?
-        v.inode = std.sys.Fs.stat_fd(fd)?.inode
-        if size > LOOK_BACK {
-            let _ = std.sys.Fs.read_at(fd, size - LOOK_BACK, LOOK_BACK, mut start)?
+    if log is .Some(fd) {
+        let size = std.sys.Fs.size(fd) ?? 0
+        if size > LOOK_BACK && (std.sys.Fs.read_at(fd, size - LOOK_BACK, LOOK_BACK, mut start) ?? 0) > 0 {
             v.at = size - LOOK_BACK + std.num.min(std.bytes.find_byte(start.view_of(), 0, start.len(), '\n') + 1, start.len())
         }
-    } catch { _ => {} }
+    }
 }
 
 /// Adds what's new in the log to `into`. The log is replaced when it gets long, so this finishes
-/// the old file before starting on the new one.
-fn read_log(mut v: View, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let log = memory_file(v.dir, "log")
-    try {
-        let fd = std.sys.Fs.open(log, .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let inode = std.sys.Fs.stat_fd(fd)?.inode
-        if inode != v.inode {
-            if v.inode != 0 { let _ = try read_rest(mut v, "$log.old", mut into) }
-            v.inode = inode
-            v.at = 0
-        }
-        v.at += std.sys.Fs.read_at(fd, v.at, READ_MAX, mut into)?
-    } catch { _ => {} }
-    into.len() > 0
+/// the one it has open before starting on the new one.
+fn read_log(mut v: View, mut log: Option<std.os.Fd>, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = memory_file(v.dir, "log")
+    // Looked up before reading: once a log is replaced, nothing more is written to it.
+    let newest = inode_at(path)
+    let current: u64 = 0
+    if log is .Some(fd) {
+        current = (try { std.sys.Fs.stat_fd(fd)?.inode } catch { _ => 0 })
+        v.at += std.sys.Fs.read_at(fd, v.at, READ_MAX, mut into) ?? 0
+    }
+    if into.len() > 0 || newest == 0 || newest == current { return into.len() > 0 }
+    // Opened before asking which log came just before it. The other way round, a log that came and
+    // went in between would be skipped without a word.
+    let old = std.mem.replace(mut log, open_log(v.dir))
+    if current != 0 && inode_at("$path.old") != current { into.push_str(TOO_FAST) }
+    if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    v.at = 0
+    if log is .Some(fd) { v.at = std.sys.Fs.read_at(fd, 0, READ_MAX, mut into) ?? 0 }
+    // Even an empty new log means there may be more to read.
+    true
 }
 
-fn read_rest(mut v: View, file: str, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(file, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    if std.sys.Fs.stat_fd(fd)?.inode == v.inode {
-        let size = std.sys.Fs.size(fd)?
-        while v.at < size {
-            let n = std.sys.Fs.read_at(fd, v.at, size - v.at, mut into)?
-            if n == 0 { break }
-            v.at += n
-        }
-    } else {
-        into.push_str("up │ some output came too fast to show\n")
-    }
-}
+fn inode_at(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.inode } catch { _ => 0 } }
