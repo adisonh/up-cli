@@ -1,0 +1,51 @@
+/// `up.toml`, for projects whose files don't say enough:
+///
+///     [services.api]
+///     run = "npm run dev"
+///     dir = "server"      # optional, relative to up.toml
+///     port = 4000         # optional, checked before starting
+///     restart = false     # optional, defaults to true
+namespace up
+
+pub fn parse_config(text: str, dir: str) -> Vec<Service> fails { PlanError } {
+    let file = std.path.join(dir, "up.toml")
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail .BadFile { file, why: "line $line: $msg" }
+    }
+    let out: Vec<Service> = []
+    let table = doc.get("services") ?? toml.Value.Table([])
+    match table {
+        .Table(entries) => for e in entries {
+            let run = e.value.get_str("run") ?? ""
+            if run.is_empty() { fail .BadFile { file, why: "[services.${e.key}] needs a `run` command" } }
+            let port: Option<u64> = if e.value.get_int("port") is .Some(n) {
+                if n < 1 || n > 65535 { fail .BadFile { file, why: "[services.${e.key}] has an invalid port, $n" } }
+                .Some(n.to_u64())
+            } else { port_in(run) }
+            let sub = e.value.get_str("dir") ?? "."
+            out.push(Service {
+                name: e.key.clone(),
+                run,
+                dir: std.path.normalize(std.path.join(dir, sub)),
+                port,
+                node: true,
+                restart: e.value.get_bool("restart") ?? true,
+            })
+        }
+        _ => {}
+    }
+    if out.len() == 0 { fail .BadFile { file, why: "it has no [services.NAME] sections" } }
+    out
+}
+
+/// `plan` as an `up.toml` for the project in `dir`.
+pub fn write_config(plan: Plan, dir: str) -> str {
+    let out: str = "# Started by `up`. Read from ${plan.source}; edit freely.\n"
+    for s in plan.services {
+        let name = if toml.is_valid_bare_key(s.name) { s.name.clone() } else { toml.format_toml_string(s.name) }
+        out.push("\n[services.$name]\nrun = ${toml.format_toml_string(s.run)}\n")
+        if s.dir != dir { out.push("dir = ${toml.format_toml_string(std.path.relative(dir, s.dir))}\n") }
+        if s.port is .Some(p) { out.push("port = $p\n") }
+    }
+    out
+}

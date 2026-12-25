@@ -1,0 +1,90 @@
+namespace up
+
+test "a clean exit is final and a crash restarts with growing waits" {
+    assert after_exit(.Code(0), 1, 0, false, true) == .Finished
+    assert after_exit(.Code(1), 1, 0, false, true) == .Restart { delay: SECOND, crashes: 1 }
+    assert after_exit(.Signal(9), 1, 3, false, true) == .Restart { delay: 8 * SECOND, crashes: 4 }
+    assert after_exit(.Code(1), 1, 5, false, true) is .GiveUp(_)
+}
+
+test "a long run clears the crash count" {
+    assert after_exit(.Code(1), 60 * SECOND, 5, false, true) == .Restart { delay: SECOND, crashes: 1 }
+}
+
+test "restarting can't fix a taken port or a missing command" {
+    assert after_exit(.Code(1), 1, 0, true, true) is .GiveUp(_)
+    assert after_exit(.Code(127), 1, 0, false, true) is .GiveUp(_)
+    assert after_exit(.Code(1), 1, 0, false, false) is .GiveUp(_)
+}
+
+test "lsof output" {
+    let got = parse_owners("p812\ng800\ncnode\nf23\np9\ng9\ncPython\nf4\n")
+    assert got.len() == 2
+    assert got[0] == Owner { pid: 812, group: 800, name: "node", dir: "" }
+    assert got[1].name == "Python"
+    assert parse_owners("").len() == 0
+}
+
+test "arguments" {
+    assert parse_args([])? == Options {}
+    let o = parse_args(["shop", "--only", "web, api", "--no-restart", "-l"])?
+    assert o.project == "shop" && o.mode == .List && !o.restart
+    assert std.text.join(o.only, "+") == "web+api"
+    assert (try parse_args(["--wat"])).is_err()
+    assert (try parse_args(["a", "b"])).is_err()
+    assert (try parse_args(["--only"])).is_err()
+}
+
+test "projects are found by path, beside this folder, or beside a folder above" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/code/shop/src")?
+        std.sys.Fs.make_dir_all("/code/blog")?
+        assert find_project(".", "/code/shop") == .Some("/code/shop")
+        assert find_project("..", "/code/shop") == .Some("/code")
+        assert find_project("blog", "/code") == .Some("/code/blog")
+        assert find_project("blog", "/code/shop/src") == .Some("/code/blog")
+        assert find_project("/code/blog", "/") == .Some("/code/blog")
+        assert find_project("nope", "/code/shop") == .None
+    }
+}
+
+test "choosing services" {
+    let all: Vec<Service> = [
+        Service { name: "web", run: "a", dir: "/" },
+        Service { name: "api", run: "b", dir: "/" },
+    ]
+    assert choose(all, [])?.len() == 2
+    assert choose(all, ["api"])?[0].run == "b"
+    assert (try choose(all, ["db"])).is_err()
+}
+
+test "stop and ps are commands, and options work after them" {
+    assert parse_args(["stop"])?.mode is .Stop
+    let o = parse_args(["stop", "shop"])?
+    assert o.mode is .Stop && o.project == "shop"
+    assert parse_args(["stop", "--all"])?.all
+    assert parse_args(["ps"])?.mode is .Ps
+    assert parse_args(["./stop"])?.project == "./stop"
+}
+
+test "a record survives being written and read" {
+    let r = parse_record("/a/b\n42\n7\n\nweb\trunning\thttp://localhost:1/\napi\tcrashed\t\n")
+    assert r is .Some(r) && r.dir == "/a/b" && r.pid == 42 && r.exit.is_none() && r.parts.len() == 2 && r.parts[1].state == "crashed"
+    assert parse_record("/a/b\n42\n7\n1\n") is .Some(r) && r.exit == .Some(1)
+    assert parse_record("").is_none()
+    assert parse_record("/a\nx\n7\n\n").is_none()
+}
+
+test "a plain stop means the innermost project around the current folder" {
+    let all: Vec<Record> = [Record { dir: "/a", pid: 1, started: 0 }, Record { dir: "/a/b", pid: 2, started: 0 }]
+    assert enclosing(all, "/a/b/c") is .Some(r) && r.pid == 2
+    assert enclosing(all, "/a/bc") is .Some(r) && r.pid == 1
+    assert enclosing(all, "/").is_none()
+}
+
+test "running times are short" {
+    assert duration(59) == "59s"
+    assert duration(3599) == "59m"
+    assert duration(3700) == "1h 1m"
+    assert duration(90000) == "1d 1h"
+}

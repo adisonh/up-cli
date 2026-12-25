@@ -1,0 +1,160 @@
+/// Reads what programs print: splits it into lines, drops control codes that would garble a
+/// shared terminal, and spots addresses and port clashes.
+namespace up
+
+/// Past this length a line without an ending is shown in pieces rather than held in memory.
+const MAX_LINE: u64 = 16384
+
+/// Calls `each` with every line `data` finishes, without its ending, and whether part of it came
+/// from an earlier read. `partial` keeps the unfinished rest for next time. Lines that arrive
+/// whole are passed as slices of `data`, so nothing is copied.
+pub fn split_lines(mut partial: std.bytes.Bytes, data: [u8], each: ([u8], bool) -> ()) {
+    let n = data.len()
+    let from: u64 = 0
+    while from < n {
+        let end = std.bytes.find_byte(data, from, n, '\n')
+        if end < n && partial.len() == 0 {
+            each(data[from..end], false)
+        } else {
+            partial.push_bytes(data[from..end])
+            if end < n || partial.len() >= MAX_LINE {
+                each(partial.view_of(), true)
+                partial.clear()
+            }
+        }
+        from = end + 1
+    }
+}
+
+const ESC: u8 = 27
+
+// `find_stop_nibble` stops at a byte when its low half's entry in LOW and its high half's entry
+// in HIGH share a bit. Together these match 0 to 31, the control codes, except tab.
+const LOW: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 3]
+const HIGH: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Appends `line` to `out` without control codes that would garble a shared terminal, such as
+/// clearing the screen. Colors stay if `colors` is set. A bare `\r` redraws a progress bar, so only
+/// what follows the last one is kept. Returns whether any color was written.
+pub fn push_clean(mut out: std.bytes.Bytes, line: [u8], colors: bool) -> bool {
+    let n = line.len()
+    while n > 0 && std.text.is_ascii_space(line[n - 1]) { n -= 1 }
+    let i: u64 = 0
+    if std.bytes.rfind_byte(line[..n], '\r') is .Some(cr) { i = cr + 1 }
+    let colored = false
+    while i < n {
+        let stop = std.bytes.find_stop_nibble(line, i, n, LOW, HIGH)
+        out.push_bytes(line[i..stop])
+        if stop == n { break }
+        i = stop + 1
+        if line[stop] != ESC || i == n { continue }
+        let kind = line[i]
+        // Not an escape sequence after all, but the start of a character such as an arrow.
+        if kind >= 128 { continue }
+        i += 1
+        if kind == '[' {
+            while i < n && (line[i] < 64 || line[i] > 126) { i += 1 }
+            if i == n { break }
+            i += 1
+            if colors && line[i - 1] == 'm' {
+                out.push_bytes(line[stop..i])
+                colored = true
+            }
+        } else if kind == ']' {
+            // A title or link, which ends at BEL or ESC \.
+            i = std.bytes.find_byte2(line, i, n, 7, ESC)
+            if i < n { i = std.num.min(n, i + (if line[i] == ESC { 2 } else { 1 })) }
+        }
+    }
+    colored
+}
+
+/// `line` as text with every escape sequence removed.
+pub fn plain(line: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let _ = push_clean(mut out, line, false)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `data` could hold an address or a port clash. This is far cheaper than looking closely,
+/// so whole reads are ruled out at once.
+pub fn may_have_url(data: [u8]) -> bool { holds(data, b"://") || holds(data, b" port") }
+pub fn may_have_clash(data: [u8]) -> bool {
+    holds(data, b" in use") || holds(data, b"EADDRINUSE") || holds(data, b"eaddrinuse")
+}
+
+fn holds(data: [u8], needle: [u8]) -> bool { std.bytes.find(data, 0, data.len(), needle) < data.len() }
+
+/// The address a line announces, written out or only as a port, as in `Tomcat started on port 8080`.
+pub fn announced_url(text: str) -> Option<str> {
+    if local_url(text) is .Some(url) { return .Some(url) }
+    let lower = std.text.ascii_lower_str(text)
+    for lead in ["listening on port", "started on port", "running on port", "listening at port", "server on port", "running at port"] {
+        let at = lower.find(lead) ?? lower.len()
+        if at == lower.len() { continue }
+        let rest = lower[at + lead.len()..].trim()
+        for skip in ["(s)", "s", ":", " "] { if rest.starts_with(skip) { rest = rest[skip.len()..].clone() } }
+        let n: u64 = 0
+        while n < rest.len() && std.text.is_ascii_digit(rest.byte(n)) { n += 1 }
+        if as_port(rest[..n]) is .Some(port) { return .Some("http://localhost:$port") }
+    }
+    .None
+}
+
+/// The first local address in plain text, such as `http://localhost:5173/`.
+pub fn local_url(text: str) -> Option<str> {
+    for scheme in ["http://", "https://"] {
+        let at = text.find(scheme) ?? text.len()
+        if at == text.len() { continue }
+        let end = at
+        while end < text.len() && is_url_byte(text.byte(end)) { end += 1 }
+        let url = text[at..end]
+        let host = url[scheme.len()..]
+        for name in ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"] {
+            if host.starts_with("$name:") {
+                // 0.0.0.0 and [::] mean "every address", which a browser can't open.
+                let rest = host[name.len()..]
+                return .Some("${scheme}localhost$rest")
+            }
+        }
+    }
+    .None
+}
+
+/// The port in an address from `local_url`, or 0.
+pub fn url_port(url: str) -> u64 {
+    let host = "://localhost:"
+    let at = url.find(host) ?? url.len()
+    if at == url.len() { 0 } else { number_at(url, at + host.len()) ?? 0 }
+}
+
+fn is_url_byte(c: u8) -> bool {
+    c > 32 && c < 127 && c != '"' && c != '\'' && c != ')' && c != ',' && c != '<' && c != '>' && c != '`'
+}
+
+/// A program saying it couldn't have its port, with the number when the line gives one.
+@derive(Copy, Eq, Show)
+pub struct Clash { port: Option<u64> }
+
+pub fn port_clash(line: str) -> Option<Clash> {
+    let text = std.text.ascii_lower_str(line)
+    if !text.contains("eaddrinuse") && !text.contains(" in use") { return .None }
+    // Prefer the number after "port", then the last one after a colon, as in `:::4000`.
+    let at = text.find("port ") ?? text.len()
+    if at < text.len() {
+        if number_at(text, at + 5) is .Some(n) { return .Some(Clash { port: .Some(n) }) }
+    }
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == ':' { if number_at(text, i + 1) is .Some(n) { found = .Some(n) } }
+    }
+    // "in use" alone could be about memory; these wordings are only about addresses.
+    let certain = text.contains("eaddrinuse") || text.contains("address already in use") || text.contains("port is already in use")
+    if found.is_some() || certain { .Some(Clash { port: found }) } else { .None }
+}
+
+fn number_at(text: str, from: u64) -> Option<u64> {
+    let end = from
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    as_port(text[from..end])
+}

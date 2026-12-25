@@ -1,0 +1,44 @@
+/// Finds which program holds a port, using `lsof`.
+namespace up
+
+@derive(Eq, Show)
+pub struct Owner {
+    pid: u64
+    /// Its process group, which tells the programs `up` started from everyone else's.
+    group: u64
+    name: str
+    dir: str
+}
+
+/// Who listens on `port`, leaving out process group `ours`. Two programs can share a port number
+/// without an error when one takes IPv4 and the other IPv6.
+pub fn port_owner(port: u64, ours: u64) -> Option<Owner> needs { std.sys.Process } {
+    for o in parse_owners(lsof(["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpgc"])) {
+        if o.group == ours { continue }
+        let cwd = lsof(["-a", "-p", "${o.pid}", "-d", "cwd", "-Fn"])
+        for line in cwd.lines() { if line.starts_with("n/") { return .Some(Owner { dir: line[1..].clone(), ..o.clone() }) } }
+        return .Some(o.clone())
+    }
+    .None
+}
+
+fn lsof(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("lsof")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 3 * SECOND)
+    // `lsof` exits 1 when nothing matches, so read the output whatever the status.
+    try { std.sys.Process.run_status(cmd)?.stdout } catch { _ => "" }
+}
+
+/// The processes in `lsof -Fpgc` output: `p` lines hold the id, `g` the group and `c` the name.
+fn parse_owners(text: str) -> Vec<Owner> {
+    let out: Vec<Owner> = []
+    let pid: u64 = 0
+    let group: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("p") { pid = std.num.parse_u64(line[1..]) ?? 0 }
+        if line.starts_with("g") { group = std.num.parse_u64(line[1..]) ?? 0 }
+        if line.starts_with("c") && pid > 0 { out.push(Owner { pid, group, name: line[1..].clone(), dir: "" }) }
+    }
+    out
+}

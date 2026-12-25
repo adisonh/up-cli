@@ -1,0 +1,116 @@
+/// `up` starts any project with one command.
+namespace up
+
+pub fn main() -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+{
+    try { run_cli()? } catch {
+        BadArgs { why } => complain("$why. See `up --help`."),
+        PlanError.Nothing { dir } => complain("I couldn't tell how to start ${tilde(dir)}. Add an up.toml there:\n\n[services.app]\nrun = \"your command\""),
+        PlanError.TooMany { dir, names } => complain("${tilde(dir)} holds ${names.len()} separate projects. Start one from there: up NAME, where NAME is ${std.text.join(names, ", ")}"),
+        PlanError.BadFile { file, why } => complain("I can't use ${tilde(file)}: $why."),
+        std.sys.IoError { path, kind } => complain("$path: $kind"),
+    }
+}
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("up: $text")
+    1
+}
+
+fn run_cli() -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+    fails { BadArgs, PlanError, std.sys.IoError }
+{
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    let o = parse_args(args)?
+    if o.mode is .Help { std.sys.Stdio.write_out(USAGE)?; return 0 }
+    if o.mode is .Version { std.sys.Stdio.write_out("up 0.1.0\n")?; return 0 }
+
+    let cwd = std.sys.Fs.resolve(".")?
+    if o.mode is .Ps { return show_running()? }
+    if o.mode is .Stop { return stop_projects(o, cwd)? }
+    let dir = find_project(o.project, cwd) ?? ""
+    if dir.is_empty() { fail BadArgs { why: "I can't find a folder called ${o.project}" } }
+    let terminal = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if o.mode is .Run && running(dir).is_some() {
+        if terminal && !has(state_dir(), "${std.path.file_name(memory_file(dir, "log")) ?? ""}") {
+            return complain("${tilde(dir)} is already running in another terminal. `up stop` there stops it.")
+        }
+        if terminal && !o.foreground { return view(dir, true, use_color(), cwd)? }
+        return complain("${tilde(dir)} is already running. `up stop` there stops it.")
+    }
+    let plan = use_active_python(plan_for(dir)?)
+
+    if o.mode is .Init {
+        let file = std.path.join(dir, "up.toml")
+        if has(dir, "up.toml") { fail .BadFile { file, why: "it already exists, so I left it alone" } }
+        std.sys.write_text(file, write_config(plan, dir))?
+        std.sys.Stdio.write_out("Wrote ${tilde(file)}\n")?
+        return 0
+    }
+
+    let services = choose(plan.services, o.only)?
+    let title = "${std.path.file_name(dir) ?? dir}, from ${plan.source}"
+    if o.mode is .List {
+        std.sys.Stdio.write_out("$title\n${describe_plan(Plan { services, ..plan.clone() }, dir)}")?
+        return 0
+    }
+
+    if !o.restart { for s in mut services { s.restart = false } }
+    if o.mode is .Serve {
+        // The commands may have changed in the moment since they were approved.
+        if !check_trust(plan, dir, .Never)? { return complain("${tilde(dir)} changed while it was starting. Run `up` again.") }
+        return run_locked("starting $title", services, plan, dir, std.sys.Env.var("NO_COLOR").is_none(), true, o.databases)?
+    }
+
+    let asking: Asking = if o.yes { .AlwaysYes } else if terminal { .Terminal } else { .Never }
+    // Installing runs a project's code too, so trust comes before everything else.
+    if !check_trust(plan, dir, asking)? {
+        let why = if terminal { "Nothing was started" } else { "${tilde(dir)} is new or has changed. Run `up` there in a terminal to approve it, or pass --yes" }
+        return complain("$why.")
+    }
+    if o.ask {
+        for d in [s.dir.clone() for s in services] { forget(d) }
+        forget(dir)
+    }
+    check_env(dir, services, asking)?
+    if !check_tools(plan.installs, services, asking)? { return 1 }
+    if !check_installs(plan.installs, services, asking)? { return 1 }
+
+    let started: Vec<str> = []
+    if plan.databases is .Some(found) {
+        let step = start_databases(found, dir, asking)?
+        if !step.go { return 1 }
+        started = step.started.clone()
+    }
+    // Without a person watching, as in a script, nobody would remember to stop it. It ends with `up`.
+    if o.foreground || !terminal { return run_locked("starting $title", services, plan, dir, use_color(), false, started)? }
+    if !start_background(dir, o, started)? {
+        if plan.databases is .Some(found) { stop_databases(found, started) }
+        return 1
+    }
+    view(dir, false, use_color(), cwd)?
+}
+
+/// Runs a project to its end while holding its lock, then stops the databases started for it.
+fn run_locked(title: str, services: Vec<Service>, plan: Plan, dir: str, color: bool, background: bool, databases: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+    fails { BadArgs, std.sys.IoError }
+{
+    let lock = lock_project(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let log = if background { memory_file(dir, "log") } else { "" }
+    for old in [log.clone(), "$log.old"] { let _ = try std.sys.Fs.remove(old) }
+    let code = try run_all(title, services, dir, color, log)
+    if plan.databases is .Some(found) { stop_databases(found, databases) }
+    let status: u8 = if code is .Ok(c) { c } else { 1 }
+    if read_record(dir) is .Some(r) { write_record(Record { exit: .Some(status.to_u64()), ..r }) }
+    code?
+}
+
+fn use_color() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("NO_COLOR").is_some() { return false }
+    std.sys.Stdio.is_tty(1) || std.sys.Env.var("FORCE_COLOR").is_some()
+}

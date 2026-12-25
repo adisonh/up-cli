@@ -1,0 +1,180 @@
+namespace up
+
+/// Everything `reads` prints, one cleaned line per entry.
+fn lines_of(reads: Vec<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let partial = std.bytes.Bytes.new()
+    for r in reads { split_lines(mut partial, r) { line, _ => out.push(cleaned(line)) } }
+    if partial.len() > 0 { out.push(cleaned(partial.view_of())) }
+    out
+}
+
+fn cleaned(line: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = push_clean(mut out, line, true)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "lines are joined across reads" {
+    assert lines_of([b"hel", b"lo\r\nwor"]) == ["hello", "wor"]
+    assert lines_of([b"a\n\nb\n"]) == ["a", "", "b"]
+}
+
+test "a character split across reads survives" {
+    assert lines_of([b"\xe2\x9e", b"\x9c ok\n"]) == ["\u{279c} ok"]
+}
+
+test "a progress bar shows only its last state" {
+    assert lines_of([b"10%\r50%\r100%\n"]) == ["100%"]
+}
+
+test "an endless line is shown in pieces" {
+    let long: Vec<u8> = Vec.filled(20000, 'x')
+    let got = lines_of([long.clone(), long])
+    assert got.len() == 2 && got[0].len() == 20000
+}
+
+test "colors stay and screen clearing goes" {
+    assert cleaned(b"\x1b[2J\x1b[H\x1b[32mok\x1b[0m") == "\x1b[32mok\x1b[0m"
+    assert plain(b"\x1b[1m\x1b[32mok\x1b[0m") == "ok"
+    assert plain(b"\x1b]0;title\x07text") == "text"
+    assert plain(b"a\tb\x08c") == "a\tbc"
+    assert plain(b"cut \x1b[3") == "cut "
+    assert plain(b"a \x1b\xe2\x9e\x9c b") == "a \u{279c} b"
+}
+
+test "local addresses" {
+    assert url_port("http://localhost:5173/") == 5173 && url_port("http://localhost") == 0
+    assert local_url(plain("  \x1b[32m➜\x1b[39m  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m")) == .Some("http://localhost:5173/")
+    assert local_url("Listening on http://0.0.0.0:8000, ok") == .Some("http://localhost:8000")
+    assert local_url("see https://vite.dev/guide") == .None
+    assert local_url("Network: http://192.168.1.4:5173/") == .None
+}
+
+fn clash_port(line: str) -> u64 {
+    if port_clash(line) is .Some(c) { c.port ?? 0 } else { 99999 }
+}
+
+test "port clashes" {
+    assert clash_port("Error: listen EADDRINUSE: address already in use :::4000") == 4000
+    assert clash_port("Port 5173 is in use, trying another one...") == 5173
+    assert clash_port("error: Failed to start server. Is port 3000 in use?") == 3000
+    assert clash_port("OSError: [Errno 48] Address already in use") == 0
+    assert clash_port("Error: That port is already in use.") == 0
+    assert clash_port("listening on port 3000") == 99999
+    assert clash_port("80% of memory in use") == 99999
+}
+
+/// Random output made of the pieces that matter: text, endings, colors and other escapes.
+fn noisy(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.pick(40) {
+        match t.pick(12) {
+            0 | 1 => out.push_str("\n"),
+            2 => out.push_str("\r"),
+            3 => out.push_str("\x1b[32m"),
+            4 => out.push_str("\x1b[2J"),
+            5 => out.push_str("\x1b]0;t\x07"),
+            6 => out.push_str("\x1b"),
+            7 => out.push_str("\t"),
+            8 => out.push_byte(t.pick(32).to_u8()),
+            9 => out.push_str("\u{279c} "),
+            _ => out.push_str("some longer plain text 123"),
+        }
+    }
+    out.into_vec()
+}
+
+test "cutting output anywhere gives the same lines as the simple reader" (seed: u64, mut t: std.Tape) {
+    let whole = noisy(mut t)
+    let old = OldReader.new()
+    let want = old.feed(whole)
+    if old.finish() is .Some(s) { want.push(s) }
+    let cut = t.pick(whole.len() + 1)
+    let a = whole.view_of()[..cut].to_vec()
+    let b = whole.view_of()[cut..].to_vec()
+    assert lines_of([a, b]) == want
+}
+
+// The first version of the reader: slow, but simple enough to trust as the answer key.
+
+/// Holds the unfinished last line of one program's output.
+struct OldReader { pending: std.bytes.Bytes }
+
+
+fn OldReader.new() -> OldReader { OldReader { pending: std.bytes.Bytes.new() } }
+
+/// Adds `bytes` and returns the lines they finish. A bare `\r` redraws a progress bar, so only
+/// what follows the last one is kept.
+fn OldReader.feed(mut b: OldReader, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in bytes {
+        if c == '\n' {
+            out.push(b.take())
+        } else {
+            b.pending.push_byte(c)
+            if b.pending.len() >= MAX_LINE { out.push(b.take()) }
+        }
+    }
+    out
+}
+
+/// The last line, if it had no newline.
+fn OldReader.finish(mut b: OldReader) -> Option<str> {
+    if b.pending.len() == 0 { .None } else { .Some(b.take()) }
+}
+
+fn OldReader.take(mut b: OldReader) -> str {
+    let text = std.text.from_utf8_lossy(b.pending.view_of())
+    b.pending.clear()
+    let line = text.trim_end()
+    let from: u64 = 0
+    for i in 0..line.len() { if line.byte(i) == '\r' { from = i + 1 } }
+    old_colors(line[from..])
+}
+
+/// `text` with colors kept and every other escape sequence removed, such as clearing the screen.
+fn old_colors(text: str) -> str { old_filter(text, true) }
+
+
+
+fn old_filter(text: str, colors: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c != 27 {
+            if c >= 32 || c == '\t' { out.push_byte(c) }
+            i += 1
+            continue
+        }
+        let start = i
+        i += 1
+        if i >= n { break }
+        let kind = text.byte(i)
+        if kind >= 128 { continue }
+        i += 1
+        if kind == '[' {
+            while i < n && (text.byte(i) < 64 || text.byte(i) > 126) { i += 1 }
+            if i >= n { break }
+            i += 1
+            if colors && text.byte(i - 1) == 'm' { out.push_str(text[start..i]) }
+        } else if kind == ']' {
+            // A title or link, which ends at BEL or ESC \.
+            while i < n && text.byte(i) != 7 && text.byte(i) != 27 { i += 1 }
+            if i < n { i += if text.byte(i) == 27 { 2 } else { 1 } }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+
+test "a server that names only its port" {
+    assert announced_url("INFO Tomcat started on port 8080 (http) with context path '/'") == .Some("http://localhost:8080")
+    assert announced_url("Tomcat started on port(s): 9000 (http)") == .Some("http://localhost:9000")
+    assert announced_url("Server listening on port 3000.") == .Some("http://localhost:3000")
+    assert announced_url("Listening on port: 81 at http://localhost:81/x") == .Some("http://localhost:81/x")
+    assert announced_url("Error: port 3000 is already in use") == .None
+    assert announced_url("listening on port") == .None
+}

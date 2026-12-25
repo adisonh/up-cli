@@ -1,0 +1,305 @@
+namespace up
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+fn names(p: Plan) -> str { std.text.join([s.name.clone() for s in p.services], " ") }
+fn runs(p: Plan) -> str { std.text.join([s.run.clone() for s in p.services], " | ") }
+
+test "a concurrently script becomes separate services, leaving out scripts it doesn't start" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"concurrently -n server,web -c blue,magenta \"npm:dev:server\" \"npm:dev:web\"","dev:server":"a","dev:web":"b","dev:worker":"c"}}"#)?
+        let p = plan_for("/p")?
+        assert names(p) == "server web"
+        assert runs(p) == "npm run dev:server | npm run dev:web"
+    }
+}
+
+test "a concurrently script with a plain command runs as written" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"concurrently \"npm:a\" \"tsc --watch\"","a":"x"}}"#)?
+        assert runs(plan_for("/p")?) == "npm run dev"
+    }
+}
+
+test "wildcards and run-p fan out" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"concurrently 'npm:dev:*'","dev:a":"x","dev:b":"y"}}"#)?
+        assert names(plan_for("/p")?) == "a b"
+        put("/q/package.json", r#"{"scripts":{"dev":"run-p one two","one":"x","two":"y"}}"#)?
+        assert names(plan_for("/q")?) == "one two"
+    }
+}
+
+test "name:dev joins dev, and dev:name variants stay out" {
+    provide { std.sys.MemFs } {
+        put("/p/bun.lock", "")?
+        put("/p/package.json", r#"{"scripts":{"dev":"bun x","dev:https":"y","start":"z","frontend:dev":"cd frontend && bun run dev"}}"#)?
+        let p = plan_for("/p")?
+        assert names(p) == "app frontend"
+        assert runs(p) == "bun run dev | bun run frontend:dev"
+    }
+}
+
+test "the package manager comes from packageManager, then the nearest lockfile" {
+    provide { std.sys.MemFs } {
+        put("/m/pnpm-lock.yaml", "")?
+        put("/m/apps/web/package.json", r#"{"scripts":{"start":"x"}}"#)?
+        assert runs(plan_for("/m/apps/web")?) == "pnpm run start"
+        put("/m/apps/web/package.json", r#"{"packageManager":"yarn@4.1.0","scripts":{"start":"x"}}"#)?
+        assert runs(plan_for("/m/apps/web")?) == "yarn run start"
+    }
+}
+
+test "missing node_modules is listed as an install" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"},"dependencies":{"vite":"5"}}"#)?
+        assert plan_for("/p")?.installs == [Install { dir: "/p", command: "npm install", wanted_by: "/p" }]
+        put("/p/node_modules/x", "")?
+        assert plan_for("/p")?.installs.len() == 0
+    }
+}
+
+test "a broken package.json is reported" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{oops")?
+        assert (try plan_for("/p")) is .Err(.BadFile { .. })
+    }
+}
+
+test "subfolders are combined when the root says nothing" {
+    provide { std.sys.MemFs } {
+        put("/p/README.md", "")?
+        put("/p/backend/go.mod", "")?
+        put("/p/backend/main.go", "package main\n\nfunc main() {}\n")?
+        put("/p/frontend/package.json", r#"{"scripts":{"dev":"vite --port 4321"}}"#)?
+        put("/p/node_modules/junk/package.json", r#"{"scripts":{"dev":"no"}}"#)?
+        let p = plan_for("/p")?
+        assert names(p) == "backend frontend"
+        assert p.services[1].dir == "/p/frontend"
+        assert p.services[1].port == .Some(4321)
+    }
+}
+
+test "a Procfile keeps its names and commands" {
+    provide { std.sys.MemFs } {
+        put("/p/Procfile", "# comment\nweb: PORT=3000 node server.js\nworker: node jobs.js --url=redis://x:1\n\nbroken\n")?
+        let p = plan_for("/p")?
+        assert names(p) == "web worker"
+        assert p.services[0].port == .Some(3000)
+        assert p.services[1].run == "node jobs.js --url=redis://x:1"
+    }
+}
+
+test "other kinds of project" {
+    provide { std.sys.MemFs } {
+        put("/django/manage.py", "")?
+        put("/django/.venv/bin/python", "")?
+        assert runs(plan_for("/django")?) == ".venv/bin/python manage.py runserver"
+        put("/rust/Cargo.toml", "[package]\nname = \"x\"\n")?
+        put("/rust/src/main.rs", "")?
+        assert runs(plan_for("/rust")?) == "cargo run"
+        put("/make/Makefile", "build:\n\tcc x.c\ndev: build\n\t./x\n")?
+        assert runs(plan_for("/make")?) == "make dev"
+        put("/dc/compose.yaml", "")?
+        assert runs(plan_for("/dc")?) == "docker compose up"
+        put("/page/index.html", "")?
+        assert names(plan_for("/page")?) == "site"
+        put("/empty/notes.txt", "")?
+        assert (try plan_for("/empty")) is .Err(.Nothing { .. })
+    }
+}
+
+test "up.toml wins over everything else and reads back what --init writes" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        put("/p/up.toml", "[services.api]\nrun = 'node api.js'\ndir = 'server'\nport = 4000\nrestart = false\n[services.\"my web\"]\nrun = \"echo \\\"hi\\\"\"\n")?
+        let p = plan_for("/p")?
+        assert names(p) == "api my web"
+        assert p.services[0].dir == "/p/server"
+        assert p.services[0].port == .Some(4000)
+        assert !p.services[0].restart
+        assert p.services[1].dir == "/p"
+
+        let again = parse_config(write_config(p, "/p"), "/p")?
+        assert again.len() == 2
+        assert again[0].dir == "/p/server" && again[0].port == .Some(4000)
+        assert again[1].name == "my web" && again[1].run == "echo \"hi\""
+    }
+}
+
+test "a mistake in up.toml is reported, not ignored" {
+    for text in ["[services.a]\ndir = 'x'\n", "[services.a]\nrun='x'\nport=99999\n", "nonsense", "title='x'\n"] {
+        assert (try parse_config(text, "/p")) is .Err(.BadFile { .. })
+    }
+}
+
+test "a project's own dev command beats a production Procfile" {
+    provide { std.sys.MemFs } {
+        put("/p/Procfile", "release: migrate\nweb: node server.js\n")?
+        assert names(plan_for("/p")?) == "web"
+        put("/p/package.json", r#"{"scripts":{"dev":"concurrently \"npm run server\" \"npm run client\"","server":"nodemon","client":"npm start --prefix frontend"}}"#)?
+        assert runs(plan_for("/p")?) == "npm run server | npm run client"
+        put("/q/Procfile", "web: x\n")?
+        put("/q/bin/dev", "")?
+        assert runs(plan_for("/q")?) == "bin/dev"
+    }
+}
+
+test "one-off jobs named like dev scripts don't start" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite","db:migrate:dev":"x","docs:dev":"x","test:browser:dev":"x"}}"#)?
+        assert runs(plan_for("/p")?) == "npm run dev"
+        put("/q/package.json", r#"{"name":"shop","scripts":{"shop:dev":"a","server:dev":"b"}}"#)?
+        assert runs(plan_for("/q")?) == "npm run shop:dev"
+        put("/r/package.json", r#"{"scripts":{"build:dev":"a"}}"#)?
+        assert (try plan_for("/r")) is .Err(.Nothing { .. })
+    }
+}
+
+test "server frameworks" {
+    provide { std.sys.MemFs } {
+        put("/fast/app/main.py", "from fastapi import FastAPI\n\napi: FastAPI = FastAPI(title='x')\n")?
+        put("/fast/uv.lock", "")?
+        assert runs(plan_for("/fast")?) == "uv run python -m uvicorn app.main:api --reload"
+        put("/flask/app.py", "import flask\napp = flask.Flask(__name__)\n")?
+        assert runs(plan_for("/flask")?) == "python3 -m flask --app app run --debug"
+        put("/factory/main.py", "def make():\n    app = FastAPI()\n")?
+        assert (try plan_for("/factory")) is .Err(.Nothing { .. })
+        put("/st/streamlit_app.py", "import streamlit as st\n")?
+        assert runs(plan_for("/st")?) == "python3 -m streamlit run streamlit_app.py --server.headless true"
+        put("/java/pom.xml", "<artifactId>spring-boot-maven-plugin</artifactId>")?
+        put("/java/mvnw", "")?
+        put("/java/compose.yml", "")?
+        assert runs(plan_for("/java")?) == "./mvnw spring-boot:run"
+        put("/net/src/Shop.AppHost/Shop.AppHost.csproj", "")?
+        assert runs(plan_for("/net")?) == "dotnet run --project src/Shop.AppHost"
+    }
+}
+
+test "Laravel starts through composer when it can" {
+    provide { std.sys.MemFs } {
+        put("/p/artisan", "")?
+        put("/p/composer.json", r#"{"scripts":{"dev":["x"]}}"#)?
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        let p = plan_for("/p")?
+        assert runs(p) == "composer run dev"
+        assert p.installs[0].command == "composer install"
+        put("/p/composer.json", "{}")?
+        assert runs(plan_for("/p")?) == "php artisan serve | npm run dev"
+    }
+}
+
+test "Rust and Go projects with several programs start the server" {
+    provide { std.sys.MemFs } {
+        put("/r/Cargo.toml", "[package]\nname = \"kv\"\n[[bin]]\nname = \"kv-cli\"\npath = \"src/bin/cli.rs\"\n[[bin]]\nname = \"kv-server\"\npath = \"src/bin/server.rs\"\n")?
+        put("/r/src/bin/cli.rs", "")?
+        put("/r/src/bin/server.rs", "")?
+        assert runs(plan_for("/r")?) == "cargo run --bin kv-server"
+        put("/g/go.mod", "")?
+        put("/g/cmd/server/main.go", "")?
+        put("/g/cmd/tool/main.go", "")?
+        put("/g/web/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        let p = plan_for("/g")?
+        assert runs(p) == "go run ./cmd/server | npm run dev"
+        assert names(p) == "app web"
+    }
+}
+
+test "a Python backend joins a website named at the top" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        put("/p/backend/main.py", "app = FastAPI()\n")?
+        assert names(plan_for("/p")?) == "app backend"
+        put("/p/package.json", r#"{"scripts":{"dev":"vite & cd backend && x"}}"#)?
+        assert names(plan_for("/p")?) == "app"
+    }
+}
+
+test "a collection of examples isn't started all at once" {
+    provide { std.sys.MemFs } {
+        for n in ["a", "b", "c", "d", "e"] { put("/p/$n/compose.yaml", "")? }
+        put("/p/f/app.py", "app = Flask(__name__)\n")?
+        assert (try plan_for("/p")) is .Err(.TooMany { .. })
+    }
+}
+
+test "a Compose file with only databases isn't the project" {
+    assert only_support("services:\n  db:\n    image: postgres:18\n  cache:\n    image: \"redis:8\"\n")
+    assert !only_support("services:\n  db:\n    image: postgres\n  app:\n    build: .\n")
+    assert !only_support("services:\n  blog:\n    image: wordpress\n")
+    assert !only_support("")
+}
+
+test "below a project's top level only folders named like parts of an app start" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{}")?
+        for n in ["api", "app", "architecture"] { put("/p/$n/package.json", r#"{"scripts":{"dev":"x"}}"#)? }
+        put("/p/docker/compose.yml", "")?
+        assert names(plan_for("/p")?) == "api app"
+    }
+}
+
+test "parent build files defer to the folders that run" {
+    provide { std.sys.MemFs } {
+        put("/p/pom.xml", "<packaging>pom</packaging> spring-boot-maven-plugin")?
+        put("/p/mvnw", "")?
+        put("/p/application/pom.xml", "spring-boot-maven-plugin")?
+        put("/p/monitoring/pom.xml", "spring-boot-maven-plugin")?
+        assert runs(plan_for("/p")?) == "../mvnw spring-boot:run"
+        put("/g/build.gradle", "api 'org.springframework.boot:spring-boot-starter-mail'\n")?
+        assert (try plan_for("/g")) is .Err(.Nothing { .. })
+        put("/kv/Cargo.toml", "[workspace]\n")?
+        put("/kv/crates/kv/src/main.rs", "")?
+        assert runs(plan_for("/kv")?) == "cargo run -p kv"
+    }
+}
+
+test "a start script of the project's own replaces the server found beside it" {
+    provide { std.sys.MemFs } {
+        put("/p/manage.py", "")?
+        put("/p/package.json", r#"{"scripts":{"start":"./bin/start"}}"#)?
+        put("/p/frontend/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        assert runs(plan_for("/p")?) == "npm run start"
+    }
+}
+
+test "versions of one program don't start together" {
+    provide { std.sys.MemFs } {
+        for n in ["initial", "complete"] { put("/p/$n/pom.xml", "spring-boot-maven-plugin")? }
+        assert (try plan_for("/p")) is .Err(.TooMany { .. })
+    }
+}
+
+test "a .NET solution without an app host starts its website" {
+    provide { std.sys.MemFs } {
+        put("/p/src/Shop.Core/Shop.Core.csproj", "Microsoft.NET.Sdk")?
+        put("/p/src/Shop.Web/Shop.Web.csproj", "Microsoft.NET.Sdk.Web")?
+        assert runs(plan_for("/p")?) == "dotnet run --project src/Shop.Web"
+    }
+}
+
+test "a Python project without an environment gets one of its own" {
+    provide { std.sys.MemFs } {
+        put("/p/manage.py", "")?
+        put("/p/requirements.txt", "django")?
+        let p = plan_for("/p")?
+        assert runs(p) == ".venv/bin/python manage.py runserver"
+        assert p.installs[0].command == "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt"
+        put("/p/.venv/bin/python", "")?
+        assert plan_for("/p")?.installs.len() == 0
+    }
+}
+
+test "empty Git submodules are fetched first" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"},"dependencies":{"a":"1"}}"#)?
+        put("/p/.gitmodules", "[submodule \"x\"]\n\tpath = libs/x\n")?
+        let p = plan_for("/p")?
+        assert p.installs.len() == 2 && p.installs[0].missing == "Git submodules"
+        put("/p/libs/x/file", "")?
+        assert plan_for("/p")?.installs.len() == 1
+    }
+}

@@ -1,0 +1,172 @@
+/// Gets a freshly cloned project ready: its `.env` file and its packages.
+namespace up
+
+const EXAMPLES: [str; 4] = [".env.example", ".env_sample", ".env.sample", ".env.template"]
+const ENV_FILES: [str; 4] = [".env", ".env.local", ".env.development", ".env.development.local"]
+
+/// Offers to create each missing `.env` from its example, and names settings that have no value.
+/// Only names are ever printed, because the values can be secrets.
+pub fn check_env(dir: str, services: Vec<Service>, asking: Asking)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let dirs: Vec<str> = [dir.clone()]
+    for s in services { if !listed(dirs, s.dir) { dirs.push(s.dir.clone()) } }
+    for d in dirs {
+        for example in EXAMPLES {
+            if read(d, example) is .Some(text) {
+                check_one_env(d, example, text, asking)?
+                break
+            }
+        }
+    }
+}
+
+fn check_one_env(dir: str, example: str, text: str, asking: Asking)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let have: Vec<str> = []
+    let found = false
+    for file in ENV_FILES {
+        if read(dir, file) is .Some(own) {
+            found = true
+            for s in env_settings(own) { have.push(s.name.clone()) }
+        }
+    }
+    let place = tilde(dir)
+    if found {
+        let missing: Vec<str> = []
+        for s in env_settings(text) {
+            if !listed(have, s.name) && std.sys.Env.var(s.name).is_none() { missing.push(s.name.clone()) }
+        }
+        if missing.len() > 0 {
+            std.sys.Stdio.write_out("Your .env in $place doesn't have ${std.text.join(missing, ", ")}, which $example lists.\n")?
+        }
+        return
+    }
+    if asking is .Never || (recall(dir, "noenv") ?? "") == dir { return }
+    if !ask(asking, "$place has a $example but no .env. Create .env from it?", true)? {
+        remember(dir, "noenv", dir)?
+        return
+    }
+    create_private(std.path.join(dir, ".env"), without_stand_ins(text))?
+    let blank: Vec<str> = []
+    for s in env_settings(text) { if s.blank { blank.push(s.name.clone()) } }
+    let next = if blank.len() == 0 { "" } else { " You may need to fill in ${std.text.join(blank, ", ")}, then restart." }
+    std.sys.Stdio.write_out("Created $place/.env.$next\n")?
+    if !git_ignores(dir) { std.sys.Stdio.write_out("Add .env to .gitignore before you put secrets in it: Git would include it.\n")? }
+}
+
+@derive(Eq, Show)
+pub struct Setting {
+    name: str
+    /// Whether the value is empty or only a stand-in such as `your-key-here`.
+    blank: bool
+}
+
+/// The settings in a `.env` file, leaving out comments and anything malformed.
+pub fn env_settings(text: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("export ") { line = line[7..].trim() }
+        let eq = line.find("=") ?? 0
+        if eq == 0 { continue }
+        let name = line[..eq].trim()
+        if !is_env_name(name) { continue }
+        out.push(Setting { name, blank: is_stand_in(line[eq + 1..].trim()) })
+    }
+    out
+}
+
+fn is_env_name(name: str) -> bool {
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false } }
+    !name.is_empty()
+}
+
+fn is_stand_in(raw: str) -> bool {
+    let value = std.text.ascii_lower_str(raw)
+    if value.starts_with("\"") || value.starts_with("'") { value = value[1..].clone() }
+    if value.is_empty() || value == "\"" || value == "'" || value == "todo" { return true }
+    for start in ["#", "<", "your-", "your_", "your ", "changeme", "change-me", "change_me", "replace", "xxx"] {
+        if value.starts_with(start) { return true }
+    }
+    value.contains("-your-") || value.contains("_your_") || value.contains("xxxx")
+}
+
+/// `text` with stand-in values emptied. A program often checks whether a key is set, and would
+/// take `your-key-here` for a real one.
+pub fn without_stand_ins(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let eq = line.find("=") ?? 0
+        let found = env_settings(line)
+        out.push(if found.len() == 1 && found[0].blank { line[..eq + 1].clone() } else { line.clone() })
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// Writes a new file only its owner can read. Never replaces one that's there.
+fn create_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+/// Whether Git leaves `.env` out. True outside a repository, where there's nothing to warn about.
+fn git_ignores(dir: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    for a in ["check-ignore", "-q", ".env"] { std.sys.arg(mut cmd, a) }
+    // 0 means ignored, 1 means not ignored, and anything else means Git can't say.
+    try { !(std.sys.Process.run_status(cmd)?.status is .Code(1)) } catch { _ => true }
+}
+
+/// Offers each missing install. Returns whether the project is ready to start.
+pub fn check_installs(installs: Vec<Install>, services: Vec<Service>, asking: Asking) -> bool
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    for i in installs {
+        let wanted = false
+        for s in services { if s.dir == i.wanted_by { wanted = true } }
+        if !wanted { continue }
+        let place = tilde(i.dir)
+        if !ask(asking, "$place has no ${i.missing} yet. Run `${i.command}`?", true)? {
+            std.sys.Stdio.eprintln("up: run `${i.command}` in $place first.")
+            return false
+        }
+        if !(run_here(["/bin/sh", "-c", i.command.clone()], i.dir)? is .Code(0)) {
+            // A half-made environment would look finished next time. This one is ours: there was none before.
+            if i.missing == "Python environment" { let _ = run_here(["rm", "-rf", ".venv"], i.dir)? }
+            std.sys.Stdio.eprintln("up: `${i.command}` failed in $place, so nothing was started.")
+            if i.missing == "Python environment" {
+                let _ = run_here(["python3", "-c", PYTHON_HINT], i.dir)?
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// The usual reason a Python package can't be found is a Python too old for it.
+const PYTHON_HINT: str = "import sys; print('up: this used Python %d.%d. If the project needs a newer one, install that and try again.' % sys.version_info[:2])"
+
+/// Runs a command in the terminal `up` is in, and in its process group, so Ctrl-C stops the
+/// command too and it can ask questions.
+pub fn run_here(args: Vec<str>, dir: str) -> std.sys.Exit needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    // `env` finds the program on PATH.
+    let argv: Vec<std.bytes.Bytes> = []
+    let all: Vec<str> = ["/usr/bin/env", "PATH=${full_path()}"]
+    for a in args { all.push(a.clone()) }
+    for a in all {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(a)
+        argv.push(arg)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.in_dir(dir)
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    std.sys.run_raw_inherit(cmd, options)?
+}

@@ -1,0 +1,80 @@
+/// The programs a project's commands need, and what to do when one isn't installed.
+namespace up
+
+struct Tool {
+    command: str
+    name: str
+    /// Its Homebrew package.
+    brew: str
+    site: str
+}
+
+fn tool(command: str, name: str, brew: str, site: str) -> Tool {
+    Tool { command: command.clone(), name: name.clone(), brew: brew.clone(), site: site.clone() }
+}
+
+fn known_tools() -> Vec<Tool> {
+    [
+        tool("npm", "Node.js", "node", "https://nodejs.org"),
+        tool("pnpm", "pnpm", "pnpm", "https://pnpm.io/installation"),
+        tool("yarn", "Yarn", "yarn", "https://yarnpkg.com/getting-started/install"),
+        tool("bun", "Bun", "oven-sh/bun/bun", "https://bun.sh"),
+        tool("go", "Go", "go", "https://go.dev/dl"),
+        tool("cargo", "Rust", "rustup", "https://rustup.rs"),
+        tool("uv", "uv", "uv", "https://docs.astral.sh/uv"),
+        tool("poetry", "Poetry", "poetry", "https://python-poetry.org"),
+        tool("python3", "Python", "python", "https://python.org"),
+        tool("php", "PHP", "php", "https://php.net"),
+        tool("composer", "Composer", "composer", "https://getcomposer.org"),
+        tool("bundle", "Ruby's Bundler", "ruby", "https://bundler.io"),
+        tool("mix", "Elixir", "elixir", "https://elixir-lang.org/install.html"),
+        tool("mvn", "Maven", "maven", "https://maven.apache.org"),
+        tool("gradle", "Gradle", "gradle", "https://gradle.org/install"),
+        tool("dotnet", ".NET", "dotnet", "https://dotnet.microsoft.com/download"),
+        tool("docker", "Docker", "--cask docker", "https://docs.docker.com/get-docker"),
+        tool("make", "make", "make", "https://www.gnu.org/software/make"),
+        tool("just", "just", "just", "https://just.systems"),
+    ]
+}
+
+/// Checks for every program the commands start with. Says how to get a missing one, or offers to
+/// fetch pnpm or Yarn. Returns whether everything is there.
+pub fn check_tools(installs: Vec<Install>, services: Vec<Service>, asking: Asking) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let commands: Vec<str> = []
+    for s in services {
+        commands.push(first_word(s.run))
+        for i in installs { if i.wanted_by == s.dir { commands.push(first_word(i.command)) } }
+    }
+    let ok = true
+    for t in known_tools() {
+        if !listed(commands, t.command) || on_path(t.command) { continue }
+        if (t.command == "pnpm" || t.command == "yarn") && on_path("corepack") {
+            if !ask(asking, "This project needs ${t.name}, which isn't installed. Get it with Node's Corepack, just for up?", true)? { return false }
+            std.sys.Fs.make_dir_all(tools_dir())?
+            if run_here(["corepack", "enable", "--install-directory", tools_dir(), t.command.clone()], "/")? is .Code(0) { continue }
+        }
+        let how = if on_path("brew") { "Install it with `brew install ${t.brew}`" } else { "Get it from ${t.site}" }
+        std.sys.Stdio.eprintln("up: this project needs ${t.name}, which isn't installed. $how, then run `up` again.")
+        ok = false
+    }
+    ok
+}
+
+fn first_word(command: str) -> str {
+    let end = command.find(" ") ?? command.len()
+    command[..end].clone()
+}
+
+/// Where `up` keeps tools it fetched, so the rest of the computer stays as it was.
+pub fn tools_dir() -> str needs { std.sys.Env } { std.path.join(state_dir(), "bin") }
+
+/// `PATH` with those tools last, so anything installed properly wins.
+pub fn full_path() -> str needs { std.sys.Env } { "${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}:${tools_dir()}" }
+
+fn on_path(command: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in full_path().split(":") { if !dir.is_empty() && has(dir, command) { return true } }
+    false
+}

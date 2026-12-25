@@ -1,0 +1,269 @@
+/// Recognizes server programs by framework: how each one starts while you work on it.
+namespace up
+
+/// The server the files directly in `dir` describe, if any.
+pub fn server_in(dir: str, mut installs: Vec<Install>) -> Option<Service> needs { std.sys.Fs } {
+    if has(dir, "manage.py") { return .Some(one("django", "${python(dir, mut installs)} manage.py runserver", dir, .Some(8000))) }
+    if has(dir, "artisan") { return .Some(laravel(dir, mut installs)) }
+    if has(dir, "bin/rails") { return .Some(one("rails", "bin/rails server", dir, .Some(3000))) }
+    if read(dir, "mix.exs") is .Some(text) {
+        if text.contains(":phoenix") { return .Some(one("phoenix", "mix phx.server", dir, .None)) }
+    }
+    if python_server(dir, mut installs) is .Some(s) { return .Some(s) }
+    if java_server(dir) is .Some(s) { return .Some(s) }
+    if cargo_run(dir) is .Some(run) { return .Some(one("app", run, dir, .None)) }
+    if has(dir, "go.mod") {
+        if go_package(dir) is .Some(at) { return .Some(one("app", "go run $at", dir, .None)) }
+    }
+    dotnet_server(dir)
+}
+
+/// Whether `s` is a script that already starts everything, assets included.
+pub fn runs_everything(s: Service) -> bool { s.run == "composer run dev" }
+
+/// The file or framework that gave `s` away, for the first line `up` prints.
+pub fn source_of(s: Service) -> str {
+    if s.run.starts_with("cargo") { return "Cargo.toml" }
+    if s.run.starts_with("go run") { return "go.mod" }
+    if s.run == "composer run dev" { return "composer.json" }
+    s.name.clone()
+}
+
+fn laravel(dir: str, mut installs: Vec<Install>) -> Service needs { std.sys.Fs } {
+    if !has(dir, "vendor") {
+        installs.push(Install { dir: dir.clone(), missing: "vendor folder", command: "composer install", wanted_by: dir.clone() })
+    }
+    if read(dir, "composer.json") is .Some(text) {
+        if (try std.json.Value.parse(text)) is .Ok(doc) {
+            if doc.get_view("scripts") is .Some(scripts) {
+                if scripts.get_view("dev").is_some() { return one("app", "composer run dev", dir, .None) }
+            }
+        }
+    }
+    one("laravel", "php artisan serve", dir, .Some(8000))
+}
+
+// Python
+
+const PYTHON_FILES: [str; 9] = [
+    "main.py", "app.py", "app/main.py", "src/main.py", "server.py", "api.py", "wsgi.py", "app/app.py", "streamlit_app.py",
+]
+
+fn python_server(dir: str, mut installs: Vec<Install>) -> Option<Service> needs { std.sys.Fs } {
+    if read(dir, ".flaskenv") is .Some(text) {
+        if text.contains("FLASK_APP") { return .Some(one("flask", "${python(dir, mut installs)} -m flask run", dir, .Some(5000))) }
+    }
+    for file in PYTHON_FILES {
+        let .Some(text) = read(dir, file) else { continue }
+        let module = file[..file.len() - 3].clone().replace("/", ".")
+        if app_variable(text, "FastAPI(") is .Some(name) {
+            return .Some(one("fastapi", "${python(dir, mut installs)} -m uvicorn $module:$name --reload", dir, .Some(8000)))
+        }
+        if app_variable(text, "Flask(").is_some() || (text.contains("import create_app") && text.contains("= create_app(")) {
+            return .Some(one("flask", "${python(dir, mut installs)} -m flask --app $module run --debug", dir, .Some(5000)))
+        }
+        if text.contains("import streamlit") {
+            // Otherwise its first start waits for an email address, which nobody can type here.
+            return .Some(one("streamlit", "${python(dir, mut installs)} -m streamlit run $file --server.headless true", dir, .Some(8501)))
+        }
+        if text.contains("import gradio") { return .Some(one("gradio", "${python(dir, mut installs)} $file", dir, .Some(7860))) }
+    }
+    .None
+}
+
+/// `app` for a line such as `app = FastAPI(title="x")`. Indented lines are inside a function,
+/// where a server can't find the app.
+fn app_variable(text: str, call: str) -> Option<str> {
+    for line in text.lines() {
+        let eq = line.find("=") ?? 0
+        if eq == 0 || line.starts_with(" ") || line.starts_with("\t") { continue }
+        let value = line[eq + 1..].trim()
+        if !value.starts_with(call) && !value.contains(".$call") { continue }
+        let name = line[..std.num.min(eq, line.find(":") ?? eq)].trim()
+        if is_env_name(name) { return .Some(name) }
+    }
+    .None
+}
+
+/// The Python to run a project with. Without an environment of its own, one is added to `installs`.
+fn python(dir: str, mut installs: Vec<Install>) -> str needs { std.sys.Fs } {
+    for venv in [".venv", "venv"] {
+        if has(dir, "$venv/bin/python") { return "$venv/bin/python" }
+    }
+    if has_up_tree(dir, "uv.lock") { return "uv run python" }
+    if has(dir, "poetry.lock") { return "poetry run python" }
+    let what = if has(dir, "requirements.txt") { "-r requirements.txt" } else if has(dir, "pyproject.toml") { "-e ." } else { return "python3" }
+    let command = "python3 -m venv .venv && .venv/bin/python -m pip install $what"
+    installs.push(Install { dir: dir.clone(), missing: "Python environment", command, wanted_by: dir.clone() })
+    ".venv/bin/python"
+}
+
+// Java, Rust, Go and .NET
+
+fn java_server(dir: str) -> Option<Service> needs { std.sys.Fs } {
+    if read(dir, "pom.xml") is .Some(text) {
+        // `pom` packaging marks a parent that only holds settings for the folders below.
+        if !text.contains("<packaging>pom</packaging>") {
+            let mvn = wrapper(dir, "mvnw", "mvn")
+            if text.contains("spring-boot-maven-plugin") { return .Some(one("spring", "$mvn spring-boot:run", dir, .Some(8080))) }
+            if text.contains("quarkus-maven-plugin") { return .Some(one("quarkus", "$mvn quarkus:dev", dir, .Some(8080))) }
+        }
+    }
+    for file in ["build.gradle", "build.gradle.kts"] {
+        let .Some(text) = read(dir, file) else { continue }
+        for line in text.lines() {
+            // With `apply false` the plugin is only named here, for other folders to use.
+            let plugin = line.contains("'org.springframework.boot'") || line.contains("\"org.springframework.boot\"")
+            if (plugin && !line.contains("apply false") && !line.trim().starts_with("//")) || line.starts_with("bootJar {") {
+                return .Some(one("spring", "${wrapper(dir, "gradlew", "gradle")} bootRun", dir, .Some(8080)))
+            }
+        }
+    }
+    .None
+}
+
+/// The build tool script a project carries, here or one folder up, or else the installed tool.
+fn wrapper(dir: str, script: str, tool: str) -> str needs { std.sys.Fs } {
+    if has(dir, script) { return "./$script" }
+    if has(std.path.parent(dir) ?? "/", script) { "../$script" } else { tool.clone() }
+}
+
+fn cargo_run(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read(dir, "Cargo.toml") else { return .None }
+    if !text.contains("[package]") {
+        // A workspace often keeps its main program in a crate named after the project.
+        let own = std.path.file_name(dir) ?? ""
+        for at in ["crates/$own", own.clone()] { if has(dir, "$at/src/main.rs") { return .Some("cargo run -p $own") } }
+        return .None
+    }
+    let names: Vec<str> = []
+    let in_bin = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { in_bin = line == "[[bin]]" }
+        if in_bin && line.starts_with("name") {
+            let parts = line.split("\"")
+            if parts.len() >= 2 { names.push(parts[1].clone()) }
+        }
+    }
+    if has(dir, "src/main.rs") && names.len() == 0 && !has(dir, "src/bin") { return .Some("cargo run") }
+    if text.contains("default-run") { return .Some("cargo run") }
+    if has(dir, "src/bin") {
+        for e in std.sys.Fs.list(std.path.join(dir, "src/bin")) ?? [] {
+            // Files a [[bin]] entry describes go by the name given there.
+            if e.name.ends_with(".rs") && !text.contains("src/bin/${e.name}") { names.push(e.name[..e.name.len() - 3].clone()) }
+        }
+    }
+    if has(dir, "src/main.rs") && !text.contains("src/main.rs") {
+        // The main program goes by the package's own name.
+        for line in text.lines() {
+            let parts = line.split("\"")
+            if line.starts_with("name") && parts.len() >= 2 { return .Some("cargo run --bin ${parts[1]}") }
+        }
+    }
+    if names.len() == 1 { return .Some("cargo run") }
+    // With several programs, plain `cargo run` refuses to choose.
+    for n in names { if n.ends_with("server") { return .Some("cargo run --bin $n") } }
+    .None
+}
+
+/// The Go package to run: the project itself, or the one in `cmd/` that is clearly the server.
+fn go_package(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.ends_with(".go") && !e.name.ends_with("_test.go") {
+            if (read(dir, e.name) ?? "").contains("\nfunc main()") { return .Some(".") }
+        }
+    }
+    let found: Vec<str> = []
+    for name in child_dirs(std.path.join(dir, "cmd")) {
+        if has(dir, "cmd/$name/main.go") { found.push(name.clone()) }
+    }
+    if found.len() == 1 { return .Some("./cmd/${found[0]}") }
+    let own = std.path.file_name(dir) ?? ""
+    for name in ["server", own, "api", "web"] { if listed(found, name) { return .Some("./cmd/$name") } }
+    .None
+}
+
+fn dotnet_server(dir: str) -> Option<Service> needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.ends_with(".csproj") {
+            if (read(dir, e.name) ?? "").contains("Microsoft.NET.Sdk.Web") { return .Some(one("dotnet", "dotnet run", dir, .None)) }
+        }
+    }
+    // An Aspire "app host" starts every part of a larger solution. Without one, look for its website.
+    let sites: Vec<str> = []
+    for base in ["", "src"] {
+        for name in child_dirs(std.path.join(dir, base)) {
+            let at = if base.is_empty() { name.clone() } else { "$base/$name" }
+            let .Some(text) = read(dir, "$at/$name.csproj") else { continue }
+            if name.ends_with("AppHost") { return .Some(one("dotnet", "dotnet run --project $at", dir, .None)) }
+            if text.contains("Microsoft.NET.Sdk.Web") { sites.push(at) }
+        }
+    }
+    for s in sites {
+        if sites.len() == 1 || s.ends_with(".Web") || s.ends_with(".Web.UI") {
+            return .Some(one("dotnet", "dotnet run --project $s", dir, .None))
+        }
+    }
+    .None
+}
+
+/// Servers that other programs use. A Docker Compose file with nothing else in it is there to
+/// support development or tests, and isn't the project itself.
+const SUPPORT_IMAGES: [str; 27] = [
+    "postgres", "postgis", "pgvector", "mysql", "mariadb", "mssql", "oracle", "cockroach", "mongo", "redis", "valkey", "memcached",
+    "elasticsearch", "opensearch", "rabbitmq", "kafka", "zookeeper", "nats", "minio", "rustfs", "localstack", "azurite",
+    "keycloak", "maildev", "mailpit", "mailhog", "adminer",
+]
+
+pub fn only_support(compose: str) -> bool {
+    let images: u64 = 0
+    for raw in compose.lines() {
+        let line = raw.trim()
+        if line.starts_with("build:") || line.starts_with("include:") || line.starts_with("extends:") { return false }
+        if !line.starts_with("image:") { continue }
+        images += 1
+        if !is_support_image(line[6..]) { return false }
+    }
+    images > 0
+}
+
+pub fn is_support_image(image: str) -> bool {
+    for name in SUPPORT_IMAGES { if image.contains(name) { return true } }
+    false
+}
+
+/// Swaps in the Python environment that is already active, if any: its owner chose it.
+pub fn use_active_python(plan: Plan) -> Plan needs { std.sys.Env } {
+    if std.sys.Env.var("VIRTUAL_ENV").is_none() && std.sys.Env.var("CONDA_PREFIX").is_none() { return plan.clone() }
+    let out = plan.clone()
+    out.installs = []
+    for i in plan.installs {
+        if i.missing != "Python environment" { out.installs.push(i.clone()); continue }
+        for s in mut out.services {
+            if s.dir == i.wanted_by && s.run.starts_with(".venv/bin/python") { s.run = "python3${s.run[16..]}" }
+        }
+    }
+    out
+}
+
+/// Adds a step for Git submodules that `git clone` left empty.
+pub fn find_submodules(dir: str, services: Vec<Service>, mut installs: Vec<Install>) needs { std.sys.Fs } {
+    let .Some(text) = read(dir, ".gitmodules") else { return }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("path") { continue }
+        let at = std.path.join(dir, line[(line.find("=") ?? line.len() - 1) + 1..].trim())
+        if (std.sys.Fs.list(at) ?? []).len() > 0 || services.len() == 0 { continue }
+        // Before the other steps, which may need the files.
+        let all: Vec<Install> = [Install {
+            dir: dir.clone(),
+            missing: "Git submodules",
+            command: "git submodule update --init --recursive",
+            wanted_by: services[0].dir.clone(),
+        }]
+        for i in installs { all.push(i.clone()) }
+        installs = all
+        return
+    }
+}

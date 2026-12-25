@@ -1,0 +1,67 @@
+/// Single-key controls while programs run.
+namespace up
+
+@derive(Copy, Eq, Show)
+pub enum Key { Restart, Open, Show(u64), ShowAll, Help, Quit }
+
+pub fn key_for(c: u8) -> Option<Key> {
+    if c == 'r' || c == 'R' { return .Some(.Restart) }
+    if c == 'o' || c == 'O' { return .Some(.Open) }
+    if c == 'q' || c == 'Q' { return .Some(.Quit) }
+    if c == 'h' || c == '?' { return .Some(.Help) }
+    if c == '0' { return .Some(.ShowAll) }
+    if c >= '1' && c <= '9' { return .Some(.Show((c - '1').to_u64())) }
+    .None
+}
+
+/// The keys in one read. Arrow and function keys arrive as ESC, `[` or `O`, and a few more
+/// characters, which mustn't count as keys of their own.
+pub fn keys_in(data: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        i += 1
+        if c != 27 {
+            if key_for(c) is .Some(k) { out.push(k) }
+        } else if i < data.len() {
+            let kind = data[i]
+            i += 1
+            if kind == '[' { while i < data.len() && (data[i] < 64 || data[i] > 126) { i += 1 } }
+            if kind == '[' || kind == 'O' { i += 1 }
+        }
+    }
+    out
+}
+
+// Leaves the terminal alone unless `up` is in front. The commands themselves run in a group of
+// their own, which TTOU would suspend for changing the terminal, so they ignore that signal.
+const IN_FRONT: str = "trap '' TTOU; case $$(ps -o stat= -p $$PPID) in *+*) ;; *) exit 0;; esac; "
+
+/// Makes keys arrive one at a time and unechoed, with reads that return at once when none are
+/// waiting. Ctrl-Z is off: it would pause `up` but not its programs, and some shells would hand
+/// back a terminal whose reads wait. Ctrl-C and line endings keep working as usual,
+/// which full raw mode would break. Returns the old settings for `close_keys`, or "" on failure.
+pub fn open_keys() -> str needs { std.sys.Process } {
+    tty_shell("${IN_FRONT}stty -g </dev/tty && stty -icanon -echo -iexten min 0 time 0 susp undef </dev/tty", "").trim()
+}
+
+pub fn close_keys(saved: str) needs { std.sys.Process } {
+    if !saved.is_empty() { let _ = tty_shell("${IN_FRONT}stty \"$$1\" </dev/tty", saved) }
+}
+
+/// Opens `url` in the default browser without waiting for it.
+pub fn open_browser(url: str) needs { std.sys.Process } {
+    let _ = tty_shell("if [ \"$$(uname)\" = Darwin ]; then open \"$$1\"; else xdg-open \"$$1\"; fi >/dev/null 2>&1 &", url)
+}
+
+fn tty_shell(script: str, arg: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone(), "sh", arg.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 3 * SECOND)
+    // Without a usable terminal there are no keys, and everything else still works.
+    try {
+        let r = std.sys.Process.run_status(cmd)?
+        if r.status is .Code(0) { r.stdout } else { "" }
+    } catch { _ => "" }
+}
