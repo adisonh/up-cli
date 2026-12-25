@@ -16,7 +16,7 @@ up --list          # what would start, without starting it
 There's no ready-made download yet. Install [Blood](https://github.com/anomalyco/blood) 0.0.22, then build it:
 
 ```sh
-git clone https://github.com/adisonh/up.git && cd up
+git clone https://github.com/adisonh/up-cli.git && cd up-cli
 blood build -o ./up --opt s --lto full
 mkdir -p ~/.local/bin && cp up ~/.local/bin/    # or any folder on your PATH
 ```
