@@ -116,6 +116,14 @@ blood check && blood test
 blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py && tests/install.sh
 ```
 
+| Folder | What's in it |
+|---|---|
+| `src` | The command itself, its options and its output |
+| `src/detect` | Works out how a project starts |
+| `src/setup` | Trust, `.env` files, installs, tools and databases |
+| `src/run` | Runs programs in the background, shows them and stops them |
+| `tests` | Unit tests (`*_tests.blood`), and tests that run the built `up` |
+
 ## License
 
 [MIT](LICENSE)
