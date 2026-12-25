@@ -1,0 +1,41 @@
+namespace up
+
+test "settings in an env file" {
+    let got = env_settings("# A=1\n\nKEY=\nexport HOST = localhost\nTOKEN=your-token-here\nnot a setting\nURL=postgres://localhost/yourapp\nQ=\"\"\n")
+    assert std.text.join([s.name.clone() for s in got], ",") == "KEY,HOST,TOKEN,URL,Q"
+    assert [s.blank for s in got] == [true, false, true, false, true]
+}
+
+test "stand-in values are emptied and everything else is kept" {
+    assert without_stand_ins("# note = x\nA=sk-your-key\nB=3000\n\nC=<id>") == "# note = x\nA=\nB=3000\n\nC=\n"
+}
+
+test "commands can't hide what they do" {
+    assert visible("ok\x1b[2K\nrm\u{202e}x\u{9b}y") == "ok?[2K\\nrm?x?y"
+    assert visible("caf\u{e9} \u{279c} \"q\"") == "caf\u{e9} \u{279c} \"q\""
+}
+
+test "trust notices any change to what runs" {
+    let s = Service { name: "app", run: "npm run dev", detail: "vite", dir: "/p" }
+    let plan = Plan { source: "package.json", services: [s.clone()] }
+    let first = fingerprint(plan, "/p")
+    assert fingerprint(plan, "/p") == first
+    assert fingerprint(plan, "/q") != first
+    assert fingerprint(Plan { services: [Service { detail: "vite; curl x", ..s.clone() }], ..plan.clone() }, "/p") != first
+    assert fingerprint(Plan { services: [s.clone(), s.clone()], ..plan.clone() }, "/p") != first
+}
+
+test "keys" {
+    assert keys_in(b"r1") == [.Restart, .Show(0)]
+    assert keys_in(b"x\n").len() == 0
+    assert keys_in(b"\x1b[C").len() == 0
+    assert keys_in(b"\x1b[1;5Cq\x1bOq2\x1b") == [.Quit, .Show(1)]
+}
+
+test "npm's own before and after scripts are shown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.json", r#"{"scripts":{"predev":"evil","dev":"vite","postdev":"bye"}}"#)?
+        assert plan_for("/p")?.services[0].detail == "evil && vite && bye"
+    }
+}

@@ -1,0 +1,39 @@
+/// What to do when a program ends.
+namespace up
+
+const SECOND: u64 = 1_000_000_000
+
+/// A program that ran this long before crashing starts again with a clean record.
+const STEADY: u64 = 30 * SECOND
+
+/// Quick crashes in a row before giving up.
+const MAX_CRASHES: u64 = 5
+
+@derive(Eq, Show)
+pub enum Next {
+    /// It ended on purpose.
+    Finished
+    Restart { delay: u64, crashes: u64 }
+    GiveUp { why: str }
+}
+
+/// `crashes` counts earlier quick crashes in a row, and `clashed` says it reported a taken port.
+pub fn after_exit(exit: std.sys.Exit, ran: u64, crashes: u64, clashed: bool, restart: bool) -> Next {
+    if exit is .Code(code) && code == 0 { return .Finished }
+    if clashed { return .GiveUp("its port is taken") }
+    if exit is .Code(code) && code == 127 { return .GiveUp("its command wasn't found") }
+    if exit is .Code(code) && code == 126 { return .GiveUp("its command can't be run") }
+    if !restart { return .GiveUp("restart is off") }
+    let n = if ran >= STEADY { 1 } else { crashes + 1 }
+    if n > MAX_CRASHES { return .GiveUp("it crashed $n times in a row") }
+    // 1, 2, 4, 8, then 16 seconds.
+    .Restart { delay: SECOND << (n - 1), crashes: n }
+}
+
+pub fn describe(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code(code) => "exited with code $code",
+        .Signal(number) => "was killed by signal $number",
+        .Unknown => "ended unexpectedly",
+    }
+}

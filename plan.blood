@@ -1,0 +1,575 @@
+/// Works out how to start a project: which programs to run, where, and under what names.
+/// Everything here only reads files, so tests run it on `std.sys.MemFs`.
+namespace up
+
+/// One program to keep running.
+@derive(Eq, Show)
+pub struct Service {
+    name: str
+    /// A shell command line.
+    run: str
+    /// What `run` stands for when it only names a script, such as `vite` for `npm run dev`.
+    detail: str = ""
+    dir: str
+    /// The port it is known to use before it starts, when the config or command says so.
+    port: Option<u64> = .None
+    /// Whether `node_modules/.bin` folders belong on its `PATH`.
+    node: bool = false
+    restart: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Plan {
+    /// What the plan was read from, such as `package.json`.
+    source: str
+    services: Vec<Service>
+    /// Packages to install before anything can start.
+    installs: Vec<Install> = []
+    databases: Option<Databases> = .None
+}
+
+@derive(Eq, Show)
+pub struct Install {
+    dir: str
+    /// What isn't there yet, for people.
+    missing: str = "node_modules"
+    command: str
+    /// The folder of the program that needs it.
+    wanted_by: str
+}
+
+@derive(Eq, Show)
+pub enum PlanError {
+    Nothing { dir: str }
+    TooMany { dir: str, names: Vec<str> }
+    BadFile { file: str, why: str }
+}
+
+const COMPOSE_FILES: [str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"]
+
+/// Folders that never hold a program of their own.
+const SKIPPED_DIRS: [str; 14] = [
+    "node_modules", "dist", "build", "target", "vendor", "docs", "public", "scripts",
+    "example", "examples", "test", "tests", "e2e", "templates",
+]
+
+/// A folder with more programs than this is a collection, not one project.
+const MAX_FOLDERS: u64 = 5
+
+/// How to start the project in `dir`. When the folder itself says nothing, looks one level down,
+/// so a folder holding `frontend/` and `backend/` starts both.
+pub fn plan_for(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
+    let plan = find_programs(dir)?
+    find_submodules(dir, plan.services, mut plan.installs)
+    // A project that uses Docker itself starts its own databases.
+    for s in plan.services { if s.run.contains("docker") || s.detail.contains("docker") { return plan } }
+    plan.databases = find_databases(dir)
+    plan
+}
+
+fn find_programs(dir: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
+    if detect(dir)? is .Some(found) { return found.clone() }
+    let services: Vec<Service> = []
+    let sources: Vec<str> = []
+    let installs: Vec<Install> = []
+    // Below a project's own top level, most folders are libraries and tools. Only trust the names
+    // people give to parts of an app.
+    let strict = false
+    for file in ["package.json", "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml"] {
+        if has(dir, file) { strict = true }
+    }
+    let docker: Vec<Plan> = []
+    for name in child_dirs(dir) {
+        if strict && !is_part_folder(name, std.path.file_name(dir) ?? "") { continue }
+        // A static page in a subfolder is more likely a template than a site to serve.
+        let .Some(sub) = detect_program(std.path.join(dir, name))? else { continue }
+        // Beside programs that run by themselves, a Docker setup is usually another way to run them.
+        if sub.services[0].run == "docker compose up" { docker.push(under(sub, name)); continue }
+        let part = under(sub, name)
+        for s in part.services { services.push(s.clone()) }
+        for i in part.installs { installs.push(i.clone()) }
+        sources.push(part.source.clone())
+    }
+    let all: Vec<str> = []
+    for x in sources { all.push(x.split("/")[0].clone()) }
+    for d in docker { all.push(d.services[0].name.clone()) }
+    if all.len() > MAX_FOLDERS || same_port(services) { fail .TooMany { dir: dir.clone(), names: all } }
+    if services.len() == 0 {
+        for d in docker { services.push(d.services[0].clone()); sources.push(d.source.clone()) }
+    }
+    if services.len() > 0 { return Plan { source: std.text.join(sources, ", "), services, installs } }
+    if has(dir, "index.html") {
+        return Plan { source: "index.html", services: [one("site", "python3 -m http.server 8000", dir, .Some(8000))] }
+    }
+    fail .Nothing { dir: dir.clone() }
+}
+
+/// Whether two folders want one port. They are then versions of one program, not parts of an app.
+fn same_port(services: Vec<Service>) -> bool {
+    for i in 0..services.len() {
+        for j in 0..i {
+            if services[i].port.is_some() && services[i].port == services[j].port && services[i].dir != services[j].dir { return true }
+        }
+    }
+    false
+}
+
+/// `sub`, found in folder `name`, with that name on its programs.
+fn under(sub: Plan, name: str) -> Plan {
+    let services: Vec<Service> = []
+    for s in sub.services {
+        let label = if sub.services.len() > 1 { "$name:${s.name}" } else { name.clone() }
+        services.push(Service { name: label, ..s.clone() })
+    }
+    Plan { source: "$name/${sub.source}", services, installs: sub.installs.clone() }
+}
+
+fn is_part_folder(name: str, project: str) -> bool {
+    for tail in ["-library", "-lib", "-kit", "-components"] { if name.ends_with(tail) { return false } }
+    let first = name.split("-")[0].clone()
+    listed(PART_NAMES, first) || listed(["src", "application", "docker"], first) || std.text.ascii_lower_str(name) == std.text.ascii_lower_str(project)
+}
+
+/// What the files directly in `dir` say, best evidence first.
+fn detect(dir: str) -> Option<Plan> needs { std.sys.Fs } fails { PlanError } {
+    if read(dir, "up.toml") is .Some(text) {
+        return .Some(Plan { source: "up.toml", services: parse_config(text, dir)? })
+    }
+    detect_program(dir)?
+}
+
+fn detect_program(dir: str) -> Option<Plan> needs { std.sys.Fs } fails { PlanError } {
+    // Files written for exactly this come first. A plain Procfile usually describes production.
+    if procfile_plan(dir, "Procfile.dev") is .Some(p) { return .Some(p) }
+    if has(dir, "bin/dev") { return single("bin/dev", "app", "bin/dev", dir, .None) }
+
+    let installs: Vec<Install> = []
+    let services: Vec<Service> = []
+    let sources: Vec<str> = []
+    let server = server_in(dir, mut installs)
+    if server is .Some(s) { services.push(s.clone()); sources.push(source_of(s)) }
+    if read(dir, "package.json") is .Some(text) {
+        let all = server is .Some(s) && runs_everything(s)
+        let found = node_services(text, dir, mut installs)?
+        // A script of the project's own, such as `./bin/start`, starts the server as well.
+        if found.len() == 1 && server.is_some() && (found[0].detail.starts_with("./") || found[0].detail.starts_with("bin/")) {
+            services.clear()
+            sources.clear()
+        }
+        if found.len() > 0 && !all {
+            for f in found { services.push(f.clone()) }
+            sources.push("package.json")
+        }
+    }
+    if services.len() > 0 {
+        // With the server found but dropped, that script already covers both halves.
+        let covered = server.is_some() && services[0].node
+        if !covered { add_other_half(dir, server.is_some(), mut services, mut sources, mut installs)? }
+        return .Some(Plan { source: std.text.join(sources, " and "), services: unique_names(services), installs })
+    }
+
+    if procfile_plan(dir, "Procfile") is .Some(p) { return .Some(p) }
+    if read(dir, "package.blood") is .Some(text) {
+        if text.contains("entry:") { return single("package.blood", "app", "blood run", dir, .None) }
+    }
+    if read(dir, "Package.swift") is .Some(text) {
+        if text.contains(".executableTarget(") { return single("Package.swift", "app", "swift run", dir, .None) }
+    }
+    for file in ["Makefile", "makefile"] {
+        if read(dir, file) is .Some(text) {
+            if has_target(text, "dev") { return single(file, "dev", "make dev", dir, .None) }
+        }
+    }
+    for file in ["justfile", "Justfile"] {
+        if read(dir, file) is .Some(text) {
+            if has_target(text, "dev") { return single(file, "dev", "just dev", dir, .None) }
+        }
+    }
+    for file in COMPOSE_FILES {
+        if read(dir, file) is .Some(text) {
+            if !only_support(text) { return single(file, "docker", "docker compose up", dir, .None) }
+        }
+    }
+    .None
+}
+
+fn one(name: str, run: str, dir: str, port: Option<u64>) -> Service {
+    Service { name: name.clone(), run: run.clone(), dir: dir.clone(), port }
+}
+
+fn single(source: str, name: str, run: str, dir: str, port: Option<u64>) -> Option<Plan> {
+    .Some(Plan { source: source.clone(), services: [one(name, run, dir, port)] })
+}
+
+fn procfile_plan(dir: str, file: str) -> Option<Plan> needs { std.sys.Fs } {
+    let .Some(text) = read(dir, file) else { return .None }
+    let services = parse_procfile(text, dir)
+    if services.len() == 0 { return .None }
+    .Some(Plan { source: file.clone(), services })
+}
+
+/// Adds a website kept in a folder beside a server, or a server beside a website. Many projects
+/// have both and mention only one at the top.
+fn add_other_half(dir: str, has_server: bool, mut services: Vec<Service>, mut sources: Vec<str>, mut installs: Vec<Install>)
+    needs { std.sys.Fs }
+    fails { PlanError }
+{
+    if has_server {
+        if services.len() > 1 { return }
+        for name in ["frontend", "web", "client", "ui"] {
+            let sub = std.path.join(dir, name)
+            let .Some(text) = read(sub, "package.json") else { continue }
+            let found = node_services(text, sub, mut installs)?
+            if found.len() == 1 {
+                services.push(Service { name: name.clone(), ..found[0].clone() })
+                sources.push("$name/package.json")
+                return
+            }
+        }
+        return
+    }
+    for name in ["backend", "server", "api"] {
+        let sub = std.path.join(dir, name)
+        // With a package.json of its own, the top one most likely starts it already.
+        if has(sub, "package.json") || mentions(services, name) { continue }
+        if server_in(sub, mut installs) is .Some(s) {
+            services.push(Service { name: name.clone(), ..s.clone() })
+            sources.push("$name/${source_of(s)}")
+            return
+        }
+    }
+}
+
+fn mentions(services: Vec<Service>, folder: str) -> bool {
+    for s in services { if s.detail.contains(folder) { return true } }
+    false
+}
+
+/// Tells apart programs that ended up with the same name.
+fn unique_names(services: Vec<Service>) -> Vec<Service> {
+    let out: Vec<Service> = []
+    let seen: Vec<str> = []
+    for s in services {
+        let name = s.name.clone()
+        if listed(seen, name) { name = if s.node { "assets" } else { "server" } }
+        while listed(seen, name) { name.push("2") }
+        seen.push(name.clone())
+        out.push(Service { name, ..s.clone() })
+    }
+    out
+}
+
+/// Whether a Makefile or justfile defines `name` at the start of a line.
+fn has_target(text: str, name: str) -> bool {
+    for line in text.lines() {
+        if line.starts_with("$name:") && !line.starts_with("$name:=") { return true }
+    }
+    false
+}
+
+// Procfile
+
+fn parse_procfile(text: str, dir: str) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let colon = line.find(":") ?? 0
+        if colon == 0 { continue }
+        let run = line[colon + 1..].trim()
+        if run.is_empty() { continue }
+        let name = line[..colon].trim()
+        // Heroku runs `release` once per deploy.
+        if name == "release" { continue }
+        out.push(Service { name, port: port_in(run), run, dir: dir.clone(), node: true })
+    }
+    out
+}
+
+// package.json
+
+struct Script {
+    name: str
+    body: str
+}
+
+fn node_services(text: str, dir: str, mut installs: Vec<Install>) -> Vec<Service>
+    needs { std.sys.Fs }
+    fails { PlanError }
+{
+    let doc = parse_package(text, dir)?
+    let scripts = scripts_of(doc)
+    let own_name = if doc.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let picked = pick_scripts(scripts, own_name)
+    if picked.len() == 0 { return [] }
+
+    let tool = package_manager(doc, dir)
+    if lacks_packages(doc, dir) { installs.push(Install { dir: dir.clone(), command: "$tool install", wanted_by: dir.clone() }) }
+    let out: Vec<Service> = []
+    for s in picked {
+        let name = short_name(s.name, picked.len())
+        // npm also runs `pre` and `post` scripts by itself, so they belong in what we show.
+        let before = if find_script(scripts, "pre${s.name}") is .Some(p) { "${p.body} && " } else { "" }
+        let after = if find_script(scripts, "post${s.name}") is .Some(p) { " && ${p.body}" } else { "" }
+        out.push(Service {
+            name,
+            run: "$tool run ${s.name}",
+            detail: "$before${s.body}$after",
+            dir: dir.clone(),
+            port: port_in(s.body),
+            node: true,
+        })
+        // `cd frontend && ...` and `npm start --prefix frontend` use a folder with its own packages.
+        let words = shell_words(s.body)
+        let inside: str = if words.len() > 2 && words[0] == "cd" { words[1].clone() } else { "" }
+        for i in 1..words.len() { if words[i - 1] == "--prefix" && words[0] == "npm" { inside = words[i].clone() } }
+        if !inside.is_empty() {
+            let sub = std.path.normalize(std.path.join(dir, inside))
+            if read(sub, "package.json") is .Some(own) {
+                let inner = parse_package(own, sub)?
+                if lacks_packages(inner, sub) {
+                    installs.push(Install { command: "${package_manager(inner, sub)} install", dir: sub, wanted_by: dir.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_package(text: str, dir: str) -> std.json.Value fails { PlanError } {
+    try { std.json.Value.parse(text)? } catch {
+        _ => fail .BadFile { file: std.path.join(dir, "package.json"), why: "it isn't valid JSON" }
+    }
+}
+
+fn lacks_packages(doc: std.json.Value, dir: str) -> bool needs { std.sys.Fs } {
+    has_dependencies(doc) && !has_up_tree(dir, "node_modules") && !has_up_tree(dir, ".pnp.cjs")
+}
+
+fn scripts_of(doc: std.json.Value) -> Vec<Script> {
+    let out: Vec<Script> = []
+    if doc.get_view("scripts") is .Some(table) {
+        match table {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(body) { out.push(Script { name: keys[i].clone(), body }) }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Names that mean a long-running part of the app. Others, as in `db:migrate:dev` or `docs:dev`,
+/// are often one-off jobs or side projects, which nobody expects to start.
+const PART_NAMES: [str; 14] = [
+    "frontend", "backend", "front", "back", "client", "server", "web", "api", "app", "ui", "worker", "workers", "website", "admin",
+]
+
+/// The scripts that together start the project. A `dev` that only fans out to other scripts with
+/// `concurrently` is replaced by those scripts, so each gets its own label and restarts alone.
+fn pick_scripts(scripts: Vec<Script>, own_name: str) -> Vec<Script> {
+    let out: Vec<Script> = []
+    if find_script(scripts, "dev") is .Some(dev) {
+        for name in fan_out(dev.body, scripts) {
+            if find_script(scripts, name) is .Some(s) { out.push(s) }
+        }
+        if out.len() > 0 { return out }
+        out.push(dev.clone())
+        // `frontend:dev` beside `dev` names a second program, unless `dev` runs them all already.
+        // `dev:https` is usually a variant.
+        for many in ["turbo", "concurrently", "npm-run-all", "run-p", "lerna", "nx ", " -r "] { if dev.body.contains(many) { return out } }
+        for s in scripts { if is_part(s.name, "", ":dev") { out.push(s.clone()) } }
+        return out
+    }
+    for name in ["dev:$own_name", "$own_name:dev"] {
+        if !own_name.is_empty() { if find_script(scripts, name) is .Some(s) { return [s] } }
+    }
+    for s in scripts { if is_part(s.name, "dev:", "") || is_part(s.name, "", ":dev") { out.push(s.clone()) } }
+    if out.len() > 0 { return out }
+    for name in ["develop", "start:dev", "start", "serve"] {
+        if find_script(scripts, name) is .Some(s) { return [s] }
+    }
+    for s in scripts { if is_part(s.name, "start:", "") { out.push(s.clone()) } }
+    if out.len() > 0 { return out }
+    // A single `NAME:dev` can only mean one thing.
+    for s in scripts {
+        let job = s.name.split(":")[0].clone()
+        if (job == "dev" || s.name.ends_with(":dev")) && !listed(["build", "test", "lint", "db", "docs"], job) { out.push(s.clone()) }
+    }
+    if out.len() == 1 { out } else { [] }
+}
+
+fn is_part(name: str, before: str, after: str) -> bool {
+    if name.len() <= before.len() + after.len() || !name.starts_with(before) || !name.ends_with(after) { return false }
+    listed(PART_NAMES, name[before.len()..name.len() - after.len()])
+}
+
+fn find_script(scripts: Vec<Script>, name: str) -> Option<Script> {
+    for s in scripts { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// The script names a `concurrently` or `run-p` command starts, or nothing when any part of the
+/// command isn't a plain script reference: then the command runs as written.
+fn fan_out(body: str, scripts: Vec<Script>) -> Vec<str> {
+    let words = shell_words(body)
+    if words.len() < 2 { return [] }
+    let parallel = words[0] == "run-p"
+    if words[0] == "npx" { words = words[1..].to_vec() }
+    if words[0] != "concurrently" && !parallel { return [] }
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if word.starts_with("-") {
+            if listed(FLAGS_WITH_VALUE, word) && !parallel { i += 1; continue }
+            if word.contains("=") || listed(PLAIN_FLAGS, word) { continue }
+            return []
+        }
+        let name = script_ref(word, parallel)
+        if name.is_empty() { return [] }
+        if name.ends_with("*") {
+            let stem = name[..name.len() - 1]
+            for s in scripts { if s.name.starts_with(stem) { out.push(s.name.clone()) } }
+        } else if find_script(scripts, name).is_some() {
+            out.push(name)
+        } else {
+            return []
+        }
+    }
+    out
+}
+
+/// `dev:web` for `npm:dev:web` or `npm run dev:web`, or nothing when the word isn't a script reference.
+/// `run-p` takes bare script names.
+fn script_ref(word: str, bare: bool) -> str {
+    if bare { return word.clone() }
+    let parts = shell_words(word)
+    if parts.len() == 3 && listed(["npm", "pnpm", "yarn", "bun"], parts[0]) && parts[1] == "run" { return parts[2].clone() }
+    let colon = word.find(":") ?? 0
+    if listed(["npm", "pnpm", "yarn", "bun"], word[..colon]) { word[colon + 1..].clone() } else { "" }
+}
+
+const FLAGS_WITH_VALUE: [str; 12] = [
+    "-n", "--names", "-c", "--prefix-colors", "-p", "--prefix", "-s", "--success",
+    "--restart-tries", "--restart-after", "-m", "--max-processes",
+]
+const PLAIN_FLAGS: [str; 12] = [
+    "-k", "--kill-others", "--kill-others-on-fail", "-r", "--raw", "--no-color", "--timings", "-l", "--print-label", "-i", "-g", "--group",
+]
+
+/// Splits a command into words, honouring single and double quotes.
+fn shell_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started = false
+    let quote: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            started = true
+        } else if c == ' ' || c == '\t' {
+            if started { out.push(word.to_str() ?? "") }
+            word.clear()
+            started = false
+        } else {
+            word.push_byte(c)
+            started = true
+        }
+    }
+    if started { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// `dev:server` reads better as `server` once there is more than one.
+fn short_name(script: str, count: u64) -> str {
+    if count == 1 { return "app" }
+    if script.starts_with("dev:") { return script[4..].clone() }
+    if script.starts_with("start:") { return script[6..].clone() }
+    if script.ends_with(":dev") { return script[..script.len() - 4].clone() }
+    if script == "dev" { "app" } else { script.clone() }
+}
+
+fn package_manager(doc: std.json.Value, dir: str) -> str needs { std.sys.Fs } {
+    if doc.get_view("packageManager") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            for tool in ["bun", "pnpm", "yarn", "npm"] { if text.starts_with("$tool@") { return tool.clone() } }
+        }
+    }
+    let at = dir.clone()
+    while true {
+        if has(at, "bun.lock") || has(at, "bun.lockb") { return "bun" }
+        if has(at, "pnpm-lock.yaml") { return "pnpm" }
+        if has(at, "yarn.lock") { return "yarn" }
+        if has(at, "package-lock.json") { return "npm" }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { break }
+        at = up
+    }
+    "npm"
+}
+
+fn has_dependencies(doc: std.json.Value) -> bool {
+    for key in ["dependencies", "devDependencies"] {
+        if doc.get_view(key) is .Some(v) { if v.len() > 0 { return true } }
+    }
+    false
+}
+
+/// A port written in a command, as `--port 3000`, `--port=3000`, `-p 3000` or `PORT=3000`.
+pub fn port_in(command: str) -> Option<u64> {
+    let words = shell_words(command)
+    for i in 0..words.len() {
+        for lead in ["--port=", "PORT="] {
+            if words[i].starts_with(lead) { return as_port(words[i][lead.len()..]) }
+        }
+        if (words[i] == "--port" || words[i] == "-p") && i + 1 < words.len() { return as_port(words[i + 1]) }
+    }
+    .None
+}
+
+fn as_port(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n >= 1 && n <= 65535 { .Some(n) } else { .None }
+}
+
+fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+// Files
+
+fn has(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, name)) ?? false
+}
+
+fn read(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(std.path.join(dir, name))?) } catch { _ => .None }
+}
+
+fn has_up_tree(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    while true {
+        if has(at, name) { return true }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { break }
+        at = up
+    }
+    false
+}
+
+fn child_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") && !listed(SKIPPED_DIRS, e.name) { out.push(e.name.clone()) }
+    }
+    out
+}

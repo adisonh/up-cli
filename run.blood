@@ -1,0 +1,469 @@
+/// Starts every program in a plan, prints their output side by side, restarts what crashes, and
+/// stops them all together.
+namespace up
+
+const MS: u64 = 1_000_000
+
+const MIN_PAUSE: u64 = MS
+const MAX_PAUSE: u64 = 64 * MS
+
+/// How long programs get to stop by themselves before they are killed.
+const GRACE: u64 = 5 * SECOND
+
+const COLORS: [str; 6] = ["36", "35", "33", "32", "34", "31"]
+
+/// One program's state. Its process handle lives beside it in `Runner.children`.
+struct Proc {
+    service: Service
+    /// The colored name printed before each line.
+    label: std.bytes.Bytes
+    /// The start of a line whose end hasn't arrived yet.
+    partial: std.bytes.Bytes
+    started: u64 = 0
+    /// Its process group, the same number as the id of the shell that leads it.
+    group: u64 = 0
+    warned: u64 = 0
+    /// A port it just announced, to be checked for other users. 0 if none.
+    check_port: u64 = 0
+    crashes: u64 = 0
+    retry_at: Option<u64> = .None
+    ready: bool = false
+    clashed: bool = false
+    failed: bool = false
+    /// The last address it announced.
+    url: str = ""
+    /// Set while it is being restarted by hand: when to stop waiting and kill it.
+    kill_at: Option<u64> = .None
+}
+
+/// A log longer than this is set aside and a new one started. Only one old one is kept.
+const LOG_MAX: u64 = 4 << 20
+
+struct Screen {
+    color: bool
+    width: u64
+    /// Text not yet written. Writing once per round is far cheaper than once per line.
+    out: std.bytes.Bytes
+    /// Set once nothing reads our output any more.
+    broken: bool = false
+    /// The file to write to, or empty for standard output.
+    log: str = ""
+    logged: u64 = 0
+    /// Set when a program's state changed, so the record needs rewriting.
+    changed: bool = true
+}
+
+/// Runs the services of the project in `dir` until they all end or a signal arrives, writing to
+/// `log` if it isn't empty. The caller holds the project's lock. Returns `up`'s exit status.
+pub fn run_all(title: str, services: Vec<Service>, dir: str, color: bool, log: str) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let width: u64 = 2
+    for s in services { width = std.num.max(width, s.name.len()) }
+    let screen = Screen { color, width, out: std.bytes.Bytes.new(), log: log.clone() }
+    let procs: Vec<Proc> = []
+    for i in 0..services.len() {
+        let label = make_label(screen, services[i].name, COLORS[i % COLORS.len()])
+        procs.push(Proc { service: services[i].clone(), label, partial: std.bytes.Bytes.new() })
+    }
+
+    // A closed pipe (`up | head`) must reach the shutdown below, not end `up` on the spot.
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Usr1])?
+    let record = Record { dir: dir.clone(), pid: std.sys.Process.pid().to_u64(), started: std.sys.Clock.wall().ns.to_u64() }
+    note(mut screen, title)
+    flush(mut screen)
+    let children: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
+    for p in procs { children.push_linear(.None) }
+    // Written before anything slow, because the viewer is waiting for it.
+    for p in procs { record.parts.push(Part { name: p.service.name.clone(), state: "running", url: "" }) }
+    write_record(record)
+    for p in procs { if p.service.port is .Some(port) { warn_taken(mut screen, port, 0) } }
+    for i in 0..procs.len() {
+        let fresh = start(mut procs[i], mut screen)
+        if move fresh is .Some(child) { put_back(mut children[i], move child) }
+    }
+
+    let input = std.bytes.Bytes.new()
+    let pause = MIN_PAUSE
+    while !screen.broken && any_left(procs, children) {
+        let busy = false
+        for i in 0..procs.len() { if step(mut procs[i], mut children[i], mut screen, mut input) { busy = true } }
+        // The record comes first, so whoever reads about an address on screen can open it.
+        if screen.changed {
+            screen.changed = false
+            record.parts = parts_now(procs, children)
+            write_record(record)
+        }
+        flush(mut screen)
+        for p in mut procs {
+            if p.check_port == 0 { continue }
+            warn_taken(mut screen, p.check_port, p.group)
+            p.check_port = 0
+        }
+        // Never rest while output is flowing, then rest twice as long after each quiet round.
+        // Waiting on the signal watcher is the rest, so a request to stop always gets through at once.
+        pause = if busy { 0 } else { std.num.clamp(pause * 2, MIN_PAUSE, MAX_PAUSE) }
+        let signal = std.sys.Signals.wait(signals, .Some(pause)) ?? .None
+        if signal is .Some(.Usr1) {
+            restart_named(mut procs, children, mut screen, (recall(dir, "restart") ?? "").split("\n"))
+        } else if signal.is_some() {
+            break
+        }
+    }
+
+    stop_all(mut procs, mut children, mut screen, signals)
+    flush(mut screen)
+    record.parts = parts_now(procs, children)
+    write_record(record)
+    std.Vec.drain_with(move children) { move c => if move c is .Some(child) { std.sys.IoChild.abort(move child) } }
+    std.sys.SignalWatcher.close(move signals)?
+    for p in procs { if p.failed { return 1 } }
+    0
+}
+
+fn parts_now(procs: Vec<Proc>, children: Vec<Option<std.sys.IoChild>>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    for c in children.view_linear() {
+        let p = procs[i].clone()
+        let state = if p.retry_at.is_some() || p.kill_at.is_some() { "restarting" } else if c is .Some(_) { "running" } else if p.failed { "crashed" } else { "finished" }
+        out.push(Part { name: p.service.name, state, url: p.url })
+        i += 1
+    }
+    out
+}
+
+/// Restarts the programs in `names`. A running one is asked to stop, and `step` starts it again
+/// once it has.
+fn restart_named(mut procs: Vec<Proc>, children: Vec<Option<std.sys.IoChild>>, mut screen: Screen, names: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Clock }
+{
+    let groups: Vec<u64> = []
+    let i: u64 = 0
+    for c in children.view_linear() {
+        if listed(names, visible(procs[i].service.name)) && procs[i].kill_at.is_none() {
+            note(mut screen, "restarting ${procs[i].service.name}")
+            screen.changed = true
+            procs[i].crashes = 0
+            procs[i].failed = false
+            if c is .Some(_) {
+                groups.push(procs[i].group)
+                procs[i].kill_at = .Some(std.sys.Clock.now() + GRACE)
+            } else {
+                procs[i].retry_at = .Some(0)
+            }
+        }
+        i += 1
+    }
+    interrupt(groups, "INT")
+}
+
+/// Sends a signal to whole process groups: `INT`, as Ctrl-C does, or `TERM`.
+fn interrupt(groups: Vec<u64>, signal: str) needs { std.sys.Process } {
+    let script: str = ""
+    // A negative id names the whole group.
+    for g in groups { if g > 0 { script.push("kill -$signal -$g 2>/dev/null;") } }
+    if script.is_empty() { return }
+    let kill = std.sys.command("/bin/sh")
+    for a in ["-c", script] { std.sys.arg(mut kill, a) }
+    let _ = try std.sys.Process.run_status(kill)
+}
+
+fn any_left(procs: Vec<Proc>, children: Vec<Option<std.sys.IoChild>>) -> bool {
+    for p in procs { if p.retry_at.is_some() { return true } }
+    any_running(children)
+}
+
+fn any_running(children: Vec<Option<std.sys.IoChild>>) -> bool {
+    for c in children.view_linear() { if c is .Some(_) { return true } }
+    false
+}
+
+/// Starts `p`. A program that can't be started counts as failed.
+fn start(mut p: Proc, mut screen: Screen) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+{
+    p.retry_at = .None
+    p.ready = false
+    p.clashed = false
+    p.started = std.sys.Clock.now()
+    p.url = ""
+    screen.changed = true
+    // `env` adds variables without having to rebuild the whole environment.
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.in_dir(mut cmd, p.service.dir)
+    // Python holds back its output when it isn't writing to a terminal.
+    std.sys.arg(mut cmd, "PYTHONUNBUFFERED=1")
+    if screen.color { std.sys.arg(mut cmd, "FORCE_COLOR=1") }
+    if p.service.node { std.sys.arg(mut cmd, "PATH=${node_path(p.service.dir)}") }
+    for a in ["sh", "-c", p.service.run.clone()] { std.sys.arg(mut cmd, a) }
+    // Its own process group, so stopping it also stops everything it started. Its input stays
+    // open but silent, because some dev servers quit when their input ends.
+    let options = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        p.group = child.pid().to_u64()
+        .Some(move child)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            p.failed = true
+            note(mut screen, "${p.service.name} couldn't start in ${tilde(p.service.dir)}: $kind")
+            .None
+        }
+    }
+}
+
+/// `PATH` with every `node_modules/.bin` from `dir` upward in front.
+fn node_path(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parts: Vec<str> = []
+    let at = dir.clone()
+    while true {
+        if has(at, "node_modules/.bin") { parts.push(std.path.join(at, "node_modules/.bin")) }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { break }
+        at = up
+    }
+    parts.push(full_path())
+    std.text.join(parts, ":")
+}
+
+/// Prints what `p` wrote and handles its end. Returns whether it wrote anything.
+fn step(mut p: Proc, mut slot: Option<std.sys.IoChild>, mut screen: Screen, mut input: std.bytes.Bytes) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs }
+{
+    if p.retry_at is .Some(at) {
+        if std.sys.Clock.now() < at { return false }
+        let fresh = start(mut p, mut screen)
+        let old = std.mem.replace(mut slot, move fresh)
+        if move old is .Some(child) { std.sys.IoChild.abort(move child) }
+        return true
+    }
+    // Ask about the exit first: whatever it wrote before ending is then already in the pipe.
+    let ended = poll_exit(mut slot)
+    let wrote = pump(mut p, mut slot, mut screen, mut input, p.kill_at.is_none())
+    if p.kill_at is .Some(at) {
+        if ended.is_none() && std.sys.Clock.now() < at { return wrote }
+        retire(mut slot)
+        p.partial.clear()
+        p.kill_at = .None
+        p.retry_at = .Some(0)
+        return true
+    }
+    if ended is .Some(exit) {
+        retire(mut slot)
+        screen.changed = true
+        finish_line(mut p, mut screen)
+        let next = after_exit(exit, std.sys.Clock.now() - p.started, p.crashes, p.clashed, p.service.restart)
+        let name = p.service.name.clone()
+        match next {
+            .Finished => note(mut screen, "$name finished"),
+            .Restart { delay, crashes } => {
+                p.crashes = crashes
+                p.retry_at = .Some(std.sys.Clock.now() + delay)
+                note(mut screen, "$name ${describe(exit)}. Restarting in ${delay / SECOND}s")
+            }
+            .GiveUp(why) => {
+                p.failed = true
+                note(mut screen, "$name ${describe(exit)}. Not restarting: $why")
+            }
+        }
+    }
+    wrote
+}
+
+// A process handle can't be changed inside its `Option`, so these take it out and put it back.
+
+fn poll_exit(mut slot: Option<std.sys.IoChild>) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let held = std.mem.replace(mut slot, .None)
+    if move held is .Some(child) {
+        let ended = child.try_wait() ?? .Some(.Unknown)
+        put_back(mut slot, move child)
+        return ended
+    }
+    .None
+}
+
+fn put_back(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let empty = std.mem.replace(mut slot, .Some(move child))
+    if move empty is .Some(extra) { std.sys.IoChild.abort(move extra) }
+}
+
+/// Adds what is ready to `into`, in bounded amounts so one noisy program can't starve the others.
+fn read_ready(mut slot: Option<std.sys.IoChild>, mut into: std.bytes.Bytes) needs { std.sys.Process } {
+    let held = std.mem.replace(mut slot, .None)
+    if move held is .Some(child) {
+        for _ in 0..16 { if (child.read_stdout_within(mut into, 0) ?? 0) == 0 { break } }
+        put_back(mut slot, move child)
+    }
+}
+
+/// Lets go of an ended program and kills anything it left running.
+fn retire(mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .None)
+    if move old is .Some(child) { std.sys.IoChild.abort(move child) }
+}
+
+/// Prints the lines `p` has ready, using `input` as scratch space. Returns whether there was
+/// anything to read. `watch` is off once `up` is stopping.
+fn pump(mut p: Proc, mut slot: Option<std.sys.IoChild>, mut screen: Screen, mut input: std.bytes.Bytes, watch: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
+{
+    input.clear()
+    read_ready(mut slot, mut input)
+    if input.len() == 0 { return false }
+    let look = watch && worth_a_look(p, input.view_of())
+    let partial = std.mem.replace(mut p.partial, std.bytes.Bytes.new())
+    split_lines(mut partial, input.view_of()) { line, carried =>
+        // npm reports a program stopped by Ctrl-C as an error, which only alarms people.
+        if watch || !plain(line).starts_with("npm error") {
+            print_from(mut p, line, mut screen)
+            // A line that began in an earlier read wasn't covered by the check above.
+            if look || (carried && watch) { react(mut p, line, mut screen) }
+        }
+    }
+    p.partial = move partial
+    true
+}
+
+fn finish_line(mut p: Proc, mut screen: Screen) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    if p.partial.len() == 0 { return }
+    let line = std.mem.replace(mut p.partial, std.bytes.Bytes.new())
+    print_from(mut p, line.view_of(), mut screen)
+    react(mut p, line.view_of(), mut screen)
+}
+
+fn worth_a_look(p: Proc, data: [u8]) -> bool {
+    (!p.ready && may_have_url(data)) || (!p.clashed && may_have_clash(data))
+}
+
+/// Watches for an address to announce or a port clash to explain, once each per start.
+fn react(mut p: Proc, line: [u8], mut screen: Screen) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    if !worth_a_look(p, line) { return }
+    let text = plain(line)
+    if !p.clashed {
+        if port_clash(text) is .Some(clash) {
+            p.clashed = true
+            let port = clash.port ?? (p.service.port ?? 0)
+            if port > 0 { warn_taken(mut screen, port, p.group); p.warned = port }
+        }
+    }
+    if !p.ready {
+        if announced_url(text) is .Some(url) {
+            p.ready = true
+            p.url = url.clone()
+            screen.changed = true
+            note(mut screen, "${p.service.name} is at $url")
+            let port = url_port(url)
+            if port != p.warned { p.check_port = port }
+        }
+    }
+}
+
+/// Says who else holds `port`, if anyone outside process group `ours` does.
+fn warn_taken(mut screen: Screen, port: u64, ours: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    // Looking takes a moment, so show what we have first.
+    flush(mut screen)
+    if port_owner(port, ours) is .Some(o) {
+        let place = if o.dir.is_empty() { "" } else { " in ${tilde(o.dir)}" }
+        note(mut screen, "port $port is also used by ${o.name}$place. To stop it: kill ${o.pid}")
+    }
+}
+
+/// Asks every program to stop as Ctrl-C would, then kills what's left after `GRACE` or when a
+/// second request to stop arrives.
+fn stop_all(mut procs: Vec<Proc>, mut children: Vec<Option<std.sys.IoChild>>, mut screen: Screen, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+{
+    if !any_running(children) { return }
+    note(mut screen, "stopping")
+    flush(mut screen)
+    let groups: Vec<u64> = []
+    for c in children.view_linear() { if c is .Some(child) { groups.push(child.pid().to_u64()) } }
+    interrupt(groups, "INT")
+
+    let input = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + GRACE
+    let insisted = false
+    while any_running(children) {
+        for i in 0..procs.len() {
+            let ended = poll_exit(mut children[i])
+            let _ = pump(mut procs[i], mut children[i], mut screen, mut input, false)
+            if ended.is_some() { retire(mut children[i]) }
+        }
+        flush(mut screen)
+        if !any_running(children) { break }
+        let again = std.sys.Signals.wait(signals, .Some(5 * MS)) ?? .None
+        if again.is_some() && !(again is .Some(.Usr1)) { break }
+        if !insisted && std.sys.Clock.now() + 3 * SECOND >= deadline {
+            // Programs started from a script can be deaf to Ctrl-C.
+            insisted = true
+            let left: Vec<u64> = []
+            for c in children.view_linear() { if c is .Some(child) { left.push(child.pid().to_u64()) } }
+            interrupt(left, "TERM")
+        }
+        if std.sys.Clock.now() >= deadline {
+            note(mut screen, "some programs didn't stop in time, so they were killed")
+            break
+        }
+    }
+}
+
+// Printing
+
+/// A message from `up` itself.
+fn note(mut screen: Screen, text: str) needs { std.sys.Stdio } {
+    let label = make_label(screen, "up", "2")
+    let body = if screen.color { "\x1b[1m$text\x1b[0m" } else { text.clone() }
+    push_line(mut screen.out, label.view_of(), body)
+}
+
+fn make_label(screen: Screen, name: str, color: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if screen.color { out.push_str("\x1b[${color}m") }
+    out.push_str(visible(name))
+    for _ in name.len()..screen.width { out.push_byte(' ') }
+    out.push_str(if screen.color { " │\x1b[0m " } else { " │ " })
+    out
+}
+
+fn print_from(mut p: Proc, line: [u8], mut screen: Screen) {
+    push_line(mut screen.out, p.label.view_of(), line)
+}
+
+fn push_line(mut out: std.bytes.Bytes, label: [u8], line: [u8]) {
+    out.push_bytes(label)
+    let colored = push_clean(mut out, line, true)
+    // Keep a color left on by one program out of the next one's lines.
+    if colored { out.push_str("\x1b[0m") }
+    out.push_byte('\n')
+}
+
+fn flush(mut screen: Screen) needs { std.sys.Stdio, std.sys.Fs } {
+    if screen.out.len() == 0 { return }
+    if !screen.log.is_empty() {
+        // A full disk loses output, which is no reason to stop the project.
+        let _ = try append_log(mut screen)
+    } else if !screen.broken && (try std.sys.Stdio.write_out(screen.out.view_of())).is_err() {
+        screen.broken = true
+    }
+    screen.out.clear()
+}
+
+fn append_log(mut screen: Screen) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if screen.logged > LOG_MAX {
+        std.sys.Fs.rename(screen.log, "${screen.log}.old")?
+        screen.logged = 0
+    }
+    // Only its owner can read it, because programs print secrets now and then.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(screen.log), .Append, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, screen.out.view_of())?
+    screen.logged += screen.out.len()
+}
+
+pub fn tilde(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 1 && (path == home || path.starts_with("$home/")) { "~${path[home.len()..]}" } else { path.clone() }
+}

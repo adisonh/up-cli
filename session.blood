@@ -1,0 +1,176 @@
+/// A record of each running project, kept in `up`'s state folder, so other `up` commands can show
+/// it, restart it or stop it. The process that runs a project holds a lock for as long as it
+/// lives. The system lets go of the lock however that process ends, so a record is only believed
+/// while its lock is held, and a stale one can't point `up stop` at some other program.
+namespace up
+
+@derive(Eq, Show)
+pub struct Part {
+    name: str
+    /// `running`, `restarting`, `crashed` or `finished`.
+    state: str
+    url: str
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    dir: str
+    pid: u64
+    /// Wall-clock nanoseconds.
+    started: u64
+    /// Its exit status, once everything has ended.
+    exit: Option<u64> = .None
+    parts: Vec<Part> = []
+}
+
+pub fn write_record(r: Record) needs { std.sys.Fs, std.sys.Env } {
+    let exit = if r.exit is .Some(code) { "$code" } else { "" }
+    let text: str = "${r.dir}\n${r.pid}\n${r.started}\n$exit\n"
+    for p in r.parts { text.push("${visible(p.name)}\t${p.state}\t${visible(p.url)}\n") }
+    // Losing a record only makes `up ps` less informative, so it mustn't end the project.
+    let _ = try remember(r.dir, "record", text)
+}
+
+pub fn parse_record(text: str) -> Option<Record> {
+    let lines = text.split("\n")
+    if lines.len() < 4 { return .None }
+    let exit = std.num.parse_u64(lines[3]) catch { _ => 999 }
+    let r = Record {
+        dir: lines[0].clone(),
+        pid: std.num.parse_u64(lines[1]) ?? 0,
+        started: std.num.parse_u64(lines[2]) ?? 0,
+        exit: if exit == 999 { .None } else { .Some(exit) },
+    }
+    for line in lines[4..] {
+        let f = line.split("\t")
+        if f.len() == 3 { r.parts.push(Part { name: f[0].clone(), state: f[1].clone(), url: f[2].clone() }) }
+    }
+    if r.pid == 0 { .None } else { .Some(r) }
+}
+
+pub fn read_record(dir: str) -> Option<Record> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(r) = parse_record(recall(dir, "record") ?? "") else { return .None }
+    // Two folders can share a file name. See `file_safe`.
+    if r.dir == dir { .Some(r) } else { .None }
+}
+
+/// The record of the project in `dir`, if it is running now.
+pub fn running(dir: str) -> Option<Record> needs { std.sys.Fs, std.sys.Env } {
+    if is_locked(memory_file(dir, "lock")) { read_record(dir) } else { .None }
+}
+
+/// Every running project.
+pub fn all_running() -> Vec<Record> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Record> = []
+    for e in std.sys.Fs.list(state_dir()) ?? [] {
+        if !e.name.ends_with(".lock") || !is_locked(std.path.join(state_dir(), e.name)) { continue }
+        let file = "${e.name[..e.name.len() - 5]}.record"
+        if parse_record(read(state_dir(), file) ?? "") is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+fn is_locked(file: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        (try std.sys.Fs.lock(fd, .SharedNonBlocking)).is_err()
+    } catch { _ => false }
+}
+
+/// Takes the lock for `dir`, or fails when another `up` has it.
+pub fn lock_project(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BadArgs, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state_dir())?
+    let fd = std.sys.Fs.open(memory_file(dir, "lock"), .ReadWriteCreate)?
+    // Another `up` checking on this project holds the lock for a moment, so one refusal means little.
+    for _ in 0..20 {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return move fd }
+        std.sys.Clock.sleep(std.time.nanos(25 * MS))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail BadArgs { why: "${tilde(dir)} is already running" }
+}
+
+pub fn send_signal(pid: u64, signal: str) needs { std.sys.Process } {
+    let _ = quiet(["/bin/kill", "-$signal", "$pid"], "/", 5)
+}
+
+pub fn title_of(dir: str) -> str { visible(std.path.file_name(dir) ?? dir) }
+
+// `up ps` and `up stop`
+
+pub fn show_running() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let all = all_running()
+    if all.len() == 0 { std.sys.Stdio.write_out("Nothing is running.\n")?; return 0 }
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let out: str = ""
+    for r in all {
+        let width: u64 = 0
+        for p in r.parts { width = std.num.max(width, p.name.len()) }
+        out.push("${title_of(r.dir)}, for ${duration((if now > r.started { now - r.started } else { 0 }) / SECOND)}, in ${tilde(r.dir)}\n")
+        for p in r.parts {
+            let pad: str = ""
+            for _ in p.name.len()..width { pad.push(" ") }
+            let what = if p.state == "running" && !p.url.is_empty() { p.url.clone() } else { p.state.clone() }
+            out.push("  ${p.name}$pad  $what\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+pub fn duration(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 { "${seconds / 3600}h ${seconds % 3600 / 60}m" } else { "${seconds / 86400}d ${seconds % 86400 / 3600}h" }
+}
+
+/// Which of `all` a plain `up stop` means: the project `cwd` is in.
+pub fn enclosing(all: Vec<Record>, cwd: str) -> Option<Record> {
+    let best: Option<Record> = .None
+    let depth: u64 = 0
+    for r in all {
+        if (r.dir == cwd || cwd.starts_with("${r.dir}/")) && r.dir.len() > depth { best = .Some(r.clone()); depth = r.dir.len() }
+    }
+    best
+}
+
+pub fn stop_projects(o: Options, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let all = all_running()
+    let chosen: Vec<Record> = []
+    if o.all {
+        chosen = all.clone()
+    } else if o.project == "." {
+        if enclosing(all, cwd) is .Some(r) { chosen.push(r) }
+    } else {
+        let dir = find_project(o.project, cwd) ?? ""
+        for r in all { if r.dir == dir { chosen.push(r.clone()) } }
+        // A name works from anywhere.
+        if chosen.len() == 0 { for r in all { if title_of(r.dir) == o.project { chosen.push(r.clone()) } } }
+    }
+    if chosen.len() == 0 {
+        if all.len() == 0 { std.sys.Stdio.write_out("Nothing is running.\n")?; return 0 }
+        let what = if o.project == "." { "Nothing is running here" } else { "${visible(o.project)} isn't running" }
+        let names = std.text.join([title_of(r.dir) for r in all], ", ")
+        std.sys.Stdio.eprintln("up: $what. Running: $names. Stop one with `up stop NAME`, or all with `up stop --all`.")
+        return 1
+    }
+    for r in chosen { send_signal(r.pid, "TERM") }
+    let code: u8 = 0
+    for r in chosen {
+        std.sys.Stdio.write_out("Stopping ${title_of(r.dir)}...")?
+        // Programs get 5 seconds, and databases up to 30.
+        let deadline = std.sys.Clock.now() + 45 * SECOND
+        while running(r.dir).is_some() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.nanos(20 * MS)) }
+        if running(r.dir).is_some() {
+            std.sys.Stdio.write_out(" still running. Try again to force it.\n")?
+            code = 1
+        } else {
+            std.sys.Stdio.write_out(" stopped.\n")?
+        }
+    }
+    code
+}

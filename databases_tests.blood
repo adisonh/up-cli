@@ -1,0 +1,84 @@
+namespace up
+
+const MIXED: str = """
+    # local services
+    version: "3"
+    services:
+      web:
+        build: .
+        depends_on: [db]
+      db:
+        image: "postgres:18"   
+        ports:
+          - "5432:5432"
+        environment:
+          image: decoy
+
+      cache:
+        image: redis:8-alpine
+      test_db:
+        image: postgres:18
+      tools:
+        image: adminer
+        profiles: [tools]
+      proxy:
+        image: traefik
+    volumes:
+      mysql:
+        image: mysql
+    """
+
+test "databases are picked out of a Compose file" {
+    let got = databases_in(MIXED)
+    assert std.text.join(["${d.name}=${d.image}" for d in got], " ") == "db=postgres:18 cache=redis:8-alpine"
+    assert databases_in("").len() == 0
+    assert databases_in("nonsense: [").len() == 0
+}
+
+test "a project's databases come from its development file first" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        assert plan_for("/p")?.databases.is_none()
+        put("/p/compose.yml", MIXED)?
+        assert (plan_for("/p")?.databases ?? Databases { dir: "", file: "x", list: [] }).file == ""
+        put("/p/docker-compose.dev.yml", "services:\n  pg:\n    image: postgres\n")?
+        assert plan_for("/p")?.databases is .Some(d) && d.file == "docker-compose.dev.yml" && names_of(d.list) == "pg"
+    }
+}
+
+test "a choice of databases, or a project that runs Docker itself, is left alone" {
+    provide { std.sys.MemFs } {
+        put("/p/pom.xml", "spring-boot-maven-plugin")?
+        put("/p/compose.yml", "services:\n  a:\n    image: mysql:9\n  b:\n    image: postgres:18\n")?
+        assert plan_for("/p")?.databases.is_none()
+        put("/q/package.json", r#"{"scripts":{"dev":"docker compose up -d && vite"}}"#)?
+        put("/q/compose.yml", "services:\n  b:\n    image: postgres:18\n")?
+        assert plan_for("/q")?.databases.is_none()
+    }
+}
+
+test "changing a database asks for trust again" {
+    let one = Databases { dir: "/p", file: "", list: databases_in("services:\n  b:\n    image: postgres\n") }
+    let two = Databases { list: databases_in("services:\n  b:\n    image: postgres\n    privileged: true\n"), ..one.clone() }
+    let plan = Plan { source: "x", services: [], databases: .Some(one.clone()) }
+    assert fingerprint(plan, "/p") != fingerprint(Plan { databases: .Some(two), ..plan.clone() }, "/p")
+    assert fingerprint(plan, "/p") != fingerprint(Plan { databases: .Some(Databases { extra: "x", ..one }), ..plan.clone() }, "/p")
+}
+
+test "ports come from Docker's own reading of the file" {
+    let doc = std.json.Value.parse(r#"{"services":{"db":{"ports":[{"target":5432,"published":"5433"},{"target":1}]},"x":{}}}"#)?
+    assert published_ports(doc, "db") == [5433]
+    assert published_ports(doc, "x").len() == 0
+    assert published_ports(doc, "nope").len() == 0
+}
+
+test "names read as a sentence" {
+    let list = databases_in("services:\n  a:\n    image: redis\n  b:\n    image: redis\n  c:\n    image: redis\n")
+    assert names_of(list) == "a, b and c"
+    assert names_of(list[..1].to_vec()) == "a"
+}
+
+test "one-time setup jobs are told apart from databases" {
+    let got = databases_in("services:\n  db:\n    image: postgres\n    restart: always\n  bucket-init:\n    image: minio/mc\n  grant:\n    image: postgres\n    restart: \"no\"\n  look:\n    image: adminer\n")
+    assert [d.once for d in got] == [false, true, true]
+}

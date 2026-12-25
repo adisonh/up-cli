@@ -1,0 +1,340 @@
+/// Starts the databases a project keeps in a Docker Compose file, before the project itself.
+/// `up` stops only what it started, and never removes a container or its data.
+namespace up
+
+@derive(Eq, Show)
+pub struct Database {
+    /// Its name in the Compose file.
+    name: str
+    image: str
+    /// Everything the file says about it, so a change is noticed.
+    block: str
+    /// Whether it does one job, such as creating a bucket, and then ends.
+    once: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Databases {
+    dir: str
+    /// Empty for Compose's standard file names, where naming one would leave out the override file.
+    file: str
+    list: Vec<Database>
+    /// The override file, which can change any of them.
+    extra: str = ""
+}
+
+/// Files that say they are for development, best first.
+const DEV_COMPOSE: [str; 10] = [
+    "compose.dev.yaml", "compose.dev.yml", "docker-compose.dev.yml", "docker-compose.dev.yaml", "docker-compose-dev.yml",
+    "docker-compose.local.yml", "docker-compose-local.yml", "compose.local.yml", "docker-compose.db.yml", "docker-compose.middleware.yaml",
+]
+
+const OVERRIDES: [str; 4] = ["compose.override.yaml", "compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"]
+
+/// Of these, a project uses one. A file with several is offering a choice `up` can't make.
+const SQL_IMAGES: [str; 7] = ["postg", "mysql", "mariadb", "mssql", "oracle", "cockroach", "pgvector"]
+
+pub fn find_databases(dir: str) -> Option<Databases> needs { std.sys.Fs } {
+    for at in [dir.clone(), std.path.join(dir, "docker")] {
+        for file in DEV_COMPOSE {
+            if read(at, file) is .Some(text) {
+                let list = databases_in(text)
+                if list.len() > 0 { return pick_databases(Databases { dir: at.clone(), file: file.clone(), list }) }
+            }
+        }
+    }
+    for file in COMPOSE_FILES {
+        if read(dir, file) is .Some(text) {
+            let extra: str = ""
+            for o in OVERRIDES { if read(dir, o) is .Some(more) { extra.push(more) } }
+            return pick_databases(Databases { dir: dir.clone(), file: "", list: databases_in(text), extra })
+        }
+    }
+    .None
+}
+
+fn pick_databases(found: Databases) -> Option<Databases> {
+    let kinds: Vec<str> = []
+    for d in found.list {
+        for k in SQL_IMAGES { if d.image.contains(k) && !listed(kinds, k) { kinds.push(k.clone()) } }
+    }
+    if found.list.len() == 0 || kinds.len() > 1 { .None } else { .Some(found.clone()) }
+}
+
+/// The databases and similar helpers among a Compose file's services. Reads only the plain layout
+/// nearly every file has. Docker itself is asked for the details before anything starts.
+pub fn databases_in(text: str) -> Vec<Database> {
+    let out: Vec<Database> = []
+    let inside = false
+    let level: u64 = 0
+    let name: str = ""
+    let block: str = ""
+    for raw in "$text\nend:".lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let indent = indent_of(raw)
+        if inside && level == 0 && indent > 0 { level = indent }
+        if indent == 0 || indent == level {
+            if as_database(name, block) is .Some(d) { out.push(d) }
+            name = if inside && indent > 0 && line.contains(":") { unquote(line[..line.find(":") ?? 0]) } else { "" }
+            block = ""
+            if indent == 0 { inside = line.starts_with("services:"); level = 0 }
+        } else {
+            block.push("$line\n")
+        }
+    }
+    out
+}
+
+fn as_database(name: str, block: str) -> Option<Database> {
+    if name.is_empty() || name.contains("test") { return .None }
+    let image: str = ""
+    let once = false
+    for word in ["init", "bootstrap", "create", "migrat", "setup", "seed"] { if name.contains(word) { once = true } }
+    for line in block.lines() {
+        if line.starts_with("restart:") && unquote(line[8..]) == "no" { once = true }
+        // One it builds is the project's own, and one with a profile is optional.
+        if line.starts_with("build:") || line.starts_with("profiles:") { return .None }
+        if line.starts_with("image:") && image.is_empty() { image = unquote(line[6..]) }
+    }
+    // Adminer is a tool for looking inside a database, which no project needs to run.
+    if !is_support_image(image) || image.contains("adminer") { return .None }
+    .Some(Database { name: name.clone(), image, block: block.clone(), once })
+}
+
+fn indent_of(line: str) -> u64 {
+    for i in 0..line.len() { if line.byte(i) != ' ' { return i } }
+    0
+}
+
+fn unquote(text: str) -> str {
+    let t = text.trim()
+    if t.len() >= 2 && (t.starts_with("\"") || t.starts_with("'")) { t[1..t.len() - 1].clone() } else { t }
+}
+
+pub fn names_of(list: Vec<Database>) -> str {
+    let names = [visible(d.name) for d in list]
+    if names.len() < 2 { return std.text.join(names, "") }
+    "${std.text.join(names[..names.len() - 1].to_vec(), ", ")} and ${names[names.len() - 1]}"
+}
+
+// Starting them
+
+/// What came of the database step.
+pub struct DatabaseStep {
+    /// Whether to go on and start the project.
+    go: bool
+    /// What `up` started, and so should stop.
+    started: Vec<str>
+}
+
+/// Offers to start what isn't running yet, and waits until it answers.
+pub fn start_databases(found: Databases, dir: str, asking: Asking) -> DatabaseStep
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let go = DatabaseStep { go: true, started: [] }
+    let subject = "$dir\n${found.file}\n${names_of(found.list)}"
+    let answer = recall(dir, "databases") ?? ""
+    if answer == "no\n$subject" && !(asking is .AlwaysYes) { return move go }
+
+    let config = docker(found, ["config", "--format", "json"], 20)
+    if config.is_none() {
+        // Often a production file that nobody uses for development, so don't stand in the way.
+        std.sys.Stdio.eprintln("up: not starting ${names_of(found.list)}: ${config_error(found)}")
+        return move go
+    }
+    let details = try { std.json.Value.parse(config ?? "")? } catch { _ => std.json.Value.Null }
+    let running = docker(found, ["ps", "--services", "--status", "running"], 10)
+    let up_already: Vec<str> = []
+    for line in (running ?? "").lines() { up_already.push(line.trim()) }
+
+    let list: Vec<Database> = []
+    for d in found.list {
+        if d.once || listed(up_already, d.name) { continue }
+        let ports = published_ports(details, d.name)
+        // Without a port of this computer's, only other containers could reach it.
+        if ports.len() == 0 { continue }
+        let taken = false
+        for p in ports {
+            if port_owner(p, 0) is .Some(o) {
+                std.sys.Stdio.write_out("Port $p is already in use by ${o.name}, so I'll leave ${visible(d.name)} to that.\n")?
+                taken = true
+                break
+            }
+        }
+        if !taken { list.push(d.clone()) }
+    }
+    if list.len() == 0 { return move go }
+    let jobs: Vec<str> = []
+    for d in found.list { if d.once { jobs.push(d.name.clone()) } }
+
+    if answer != "yes\n$subject" {
+        if asking is .Never {
+            std.sys.Stdio.eprintln("up: not starting ${names_of(list)}. Run `up` in a terminal to choose, or pass --yes.")
+            return move go
+        }
+        let images = std.text.join([visible(d.image) for d in list], ", ")
+        let yes = ask(asking, "This project uses ${names_of(list)} ($images). Start with Docker each time?", true)?
+        remember(dir, "databases", "${if yes { "yes" } else { "no" }}\n$subject")?
+        if !yes { return move go }
+    }
+    if running.is_none() && !open_docker(found, asking)? { return start_without(asking)? }
+
+    let names = [d.name.clone() for d in list]
+    std.sys.Stdio.write_out("Starting ${names_of(list)}...\n")?
+    let args = compose_args(found, ["up", "-d", "--no-deps", "--wait", "--wait-timeout", "120"])
+    for n in names { args.push(n.clone()) }
+    // Ctrl-C reaches Docker by itself. Catching it here as well leaves time to stop what started.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let ok = (try run_here(args, found.dir)) is .Ok(.Code(0))
+    let cancelled = interrupted(signals, 0)
+    for d in list { if ok && !cancelled { ok = wait_ready(found, d, details, signals, mut cancelled) } }
+    std.sys.SignalWatcher.close(move signals)?
+    if !ok || cancelled {
+        if cancelled {
+            std.sys.Stdio.eprintln("\nup: stopping ${names_of(list)}")
+        } else {
+            std.sys.Stdio.eprintln("up: ${names_of(list)} didn't start properly, so I stopped there. `docker compose logs` in ${tilde(found.dir)} may say why.")
+        }
+        stop_databases(found, names)
+        return DatabaseStep { go: false, started: [] }
+    }
+    if jobs.len() > 0 {
+        // Compose's own waiting takes a job that ends for a failure, so these aren't waited for.
+        let job_args = compose_args(found, ["up", "-d", "--no-deps"])
+        for j in jobs { job_args.push(j.clone()) }
+        if !(run_here(job_args, found.dir)? is .Code(0)) {
+            std.sys.Stdio.eprintln("up: couldn't run ${std.text.join(jobs, ", ")}, so something may be missing.")
+        }
+    }
+    std.sys.Stdio.write_out("Ready: ${names_of(list)}\n")?
+    DatabaseStep { go: true, started: names }
+}
+
+/// Waits up to `wait` for Ctrl-C or another request to stop.
+fn interrupted(signals: std.sys.SignalWatcher, wait: u64) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.wait(signals, .Some(wait)) ?? .None).is_some()
+}
+
+/// Stops containers without removing them, so their data is there next time.
+pub fn stop_databases(found: Databases, names: Vec<str>) needs { std.sys.Process } {
+    if names.len() == 0 { return }
+    let args: Vec<str> = ["stop"]
+    for n in names { args.push(n.clone()) }
+    let _ = docker(found, args, 30)
+}
+
+fn start_without(asking: Asking) -> DatabaseStep needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // With nobody to ask, carry on: the project's own error will say what it misses.
+    let go = asking is .Never || ask(asking, "Start the project without its databases?", false)?
+    DatabaseStep { go, started: [] }
+}
+
+/// Offers to open Docker Desktop and waits for it. Returns whether Docker is running.
+fn open_docker(found: Databases, asking: Asking) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if !has("/Applications", "Docker.app") {
+        std.sys.Stdio.eprintln("up: Docker isn't running. Start it, then run `up` again.")
+        return false
+    }
+    if !ask(asking, "Docker isn't running. Open it?", true)? { return false }
+    std.sys.Stdio.write_out("Waiting for Docker...\n")?
+    let _ = quiet(["open", "-g", "-a", "Docker"], "/", 10)
+    let deadline = std.sys.Clock.now() + 120 * SECOND
+    while std.sys.Clock.now() < deadline {
+        if docker(found, ["ps", "-q"], 10).is_some() { return true }
+        std.sys.Clock.sleep(std.time.nanos(SECOND))
+    }
+    std.sys.Stdio.eprintln("up: Docker didn't start within two minutes.")
+    false
+}
+
+/// Waits until a database takes connections. Its container runs a while before that, and a
+/// project that connects too soon crashes. Compose has already waited for one with a health check.
+fn wait_ready(found: Databases, d: Database, details: std.json.Value, signals: std.sys.SignalWatcher, mut cancelled: bool) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals }
+{
+    if service_view(details, d.name, "healthcheck").is_some() { return true }
+    // Asked over TCP, because both use a private socket for a first start that ends in a restart.
+    let check: str = if d.image.contains("postg") || d.image.contains("pgvector") {
+        "pg_isready -q -h 127.0.0.1"
+    } else if d.image.contains("mysql") || d.image.contains("mariadb") {
+        "mysqladmin ping -h 127.0.0.1 --silent || mariadb-admin ping -h 127.0.0.1 --silent"
+    } else {
+        return true
+    }
+    let deadline = std.sys.Clock.now() + 90 * SECOND
+    while std.sys.Clock.now() < deadline {
+        if docker(found, ["exec", "-T", d.name.clone(), "sh", "-c", check.clone()], 10).is_some() { return true }
+        if interrupted(signals, SECOND / 4) { cancelled = true; return false }
+    }
+    false
+}
+
+/// The ports a service opens on this computer, from `docker compose config --format json`.
+pub fn published_ports(details: std.json.Value, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if service_view(details, name, "ports") is .Some(ports) {
+        for i in 0..ports.len() {
+            if ports.at_view(i) is .Some(p) {
+                if p.get_view("published") is .Some(v) {
+                    if as_port(v.as_str() ?? "${v.as_u64() ?? 0}") is .Some(n) { out.push(n) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn service_view(details: std.json.Value, name: str, key: str) -> Option<std.json.Value> {
+    if details.get_view("services") is .Some(all) {
+        if all.get_view(name) is .Some(one) {
+            if one.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+        }
+    }
+    .None
+}
+
+// Commands
+
+fn compose_args(found: Databases, rest: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["docker", "compose"]
+    if !found.file.is_empty() { args.push("-f"); args.push(found.file.clone()) }
+    for r in rest { args.push(r.clone()) }
+    args
+}
+
+/// What `docker compose` prints, or nothing when it fails.
+fn docker(found: Databases, rest: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    quiet(compose_args(found, rest), found.dir, seconds)
+}
+
+/// Why Docker can't use the Compose file, in its own words.
+fn config_error(found: Databases) -> str needs { std.sys.Process } {
+    let args = compose_args(found, ["config", "-q"])
+    let cmd = std.sys.command("docker")
+    for a in args[1..] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, found.dir)
+    std.sys.timeout(mut cmd, 20 * SECOND)
+    let why: str = "Docker can't read the Compose file"
+    try {
+        for line in std.sys.Process.run_status(cmd)?.stderr.lines() {
+            if !line.contains("level=warning") && !line.trim().is_empty() { why = visible(line.trim()) }
+        }
+    } catch { _ => why = "Docker isn't installed" }
+    why
+}
+
+fn quiet(args: Vec<str>, dir: str, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0])
+    for a in args[1..] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, seconds * SECOND)
+    try {
+        let r = std.sys.Process.run_status(cmd)?
+        if r.status is .Code(0) { .Some(r.stdout) } else { .None }
+    } catch { _ => .None }
+}

@@ -1,0 +1,95 @@
+/// Questions, and the answers `up` remembers between runs.
+namespace up
+
+/// How questions get answered: by `--yes`, by a person at a terminal, or not at all.
+@derive(Copy, Eq, Show)
+pub enum Asking { AlwaysYes, Terminal, Never }
+
+/// Asks a yes-or-no question. Enter alone means `default`, and the end of input means no.
+pub fn ask(asking: Asking, question: str, default: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let choices = if default { "[Y/n]" } else { "[y/N]" }
+    match asking {
+        .AlwaysYes => return true,
+        .Never => return false,
+        .Terminal => {}
+    }
+    while true {
+        std.sys.Stdio.write_out("$question $choices ")?
+        let .Some(line) = read_answer()? else { break }
+        if line.is_empty() { return default }
+        if line == "y" || line == "yes" { return true }
+        if line == "n" || line == "no" { return false }
+    }
+    std.sys.Stdio.write_out("\n")?
+    false
+}
+
+/// One line of input in lower case. Reads a byte at a time, so later answers stay unread.
+fn read_answer() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while true {
+        let before = line.len()
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { return .None }
+        if line.view_of()[before] == '\n' { break }
+    }
+    .Some(std.text.ascii_lower_str(plain(line.view_of())).trim())
+}
+
+/// `text` with control codes made visible, along with characters that hide or reorder text, so a
+/// project can't disguise the command it asks to run.
+pub fn visible(text: str) -> str {
+    let t: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let b1 = if i + 1 < t.len() { t[i + 1] } else { 0 }
+        let b2 = if i + 2 < t.len() { t[i + 2] } else { 0 }
+        // U+0080-9F, then U+200B-200F and U+2028-202E, then U+2060-206F, then U+FEFF.
+        let sly2 = c == 0xC2 && b1 < 0xA0
+        let sly3 = (c == 0xE2 && b1 == 0x80 && ((b2 >= 0x8B && b2 <= 0x8F) || (b2 >= 0xA8 && b2 <= 0xAE)))
+            || (c == 0xE2 && b1 == 0x81 && b2 >= 0xA0 && b2 <= 0xAF)
+            || (c == 0xEF && b1 == 0xBB && b2 == 0xBF)
+        if c == '\n' { out.push_str("\\n") } else if c < 32 || c == 127 || sly2 || sly3 { out.push_byte('?') } else { out.push_byte(c) }
+        i += if sly3 { 3 } else if sly2 { 2 } else { 1 }
+    }
+    out.to_str() ?? "?"
+}
+
+// Remembered answers: one small file each, named after the project's folder.
+
+pub fn memory_file(dir: str, kind: str) -> str needs { std.sys.Env } { std.path.join(state_dir(), "${file_safe(dir)}.$kind") }
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !base.starts_with("/") { base = std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/state") }
+    std.path.join(base, "up")
+}
+
+/// A file name for `dir`. Two folders can share one, so what's inside must name the folder too.
+fn file_safe(dir: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from = if dir.len() > 200 { dir.len() - 200 } else { 0 }
+    for i in from..dir.len() {
+        let c = dir.byte(i)
+        out.push_byte(if c == '/' { '+' } else if std.text.is_ascii_alnum(c) || c == '-' || c == '.' { c } else { '_' })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn recall(dir: str, kind: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    try { .Some(std.sys.Fs.read_text(memory_file(dir, kind))?) } catch { _ => .None }
+}
+
+pub fn remember(dir: str, kind: str, text: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let file = memory_file(dir, kind)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+}
+
+/// Forgets the answers about `dir`, apart from trust, which only a change to its commands resets.
+pub fn forget(dir: str) needs { std.sys.Fs, std.sys.Env } {
+    for kind in ["noenv", "databases"] {
+        if recall(dir, kind).is_some() { let _ = try remember(dir, kind, "") }
+    }
+}

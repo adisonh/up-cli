@@ -1,0 +1,60 @@
+/// `up` runs whatever a project says, so it shows the commands and asks before the first run, and
+/// again whenever they change.
+namespace up
+
+/// Returns whether `plan` may run.
+pub fn check_trust(plan: Plan, dir: str, asking: Asking) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let now = fingerprint(plan, dir)
+    let before = recall(dir, "trusted") ?? ""
+    if before == now { return true }
+    if asking is .Never { return false }
+    if asking is .Terminal {
+        // A shared file name could hold another folder's answer, which says nothing about this one.
+        let changed = before.starts_with("$dir\n")
+        let text: str = if changed {
+            "The commands in ${tilde(dir)} changed since you last ran it. up will now run:\n\n"
+        } else {
+            "This is your first time running ${tilde(dir)}. up will run:\n\n"
+        }
+        text.push(describe_plan(plan, dir))
+        text.push("\nThese can do anything you can do on this computer.\n")
+        std.sys.Stdio.write_out(text)?
+        if !ask(asking, "Do you trust this project?", false)? { return false }
+    }
+    remember(dir, "trusted", now)?
+    true
+}
+
+/// Everything that decides what runs. Compared as a whole, so any change asks again.
+pub fn fingerprint(plan: Plan, dir: str) -> str {
+    let out: str = "$dir\n"
+    for s in plan.services { out.push("${visible(s.name)}\t${visible(s.dir)}\t${visible(s.run)}\t${visible(s.detail)}\n") }
+    if plan.databases is .Some(found) {
+        out.push("databases\t${visible(found.dir)}\t${visible(found.file)}\t${visible(found.extra)}\n")
+        for d in found.list { out.push("${visible(d.name)}\t${visible(d.block)}\n") }
+    }
+    out
+}
+
+/// The programs in `plan`, one per line, for people.
+pub fn describe_plan(plan: Plan, dir: str) -> str {
+    let out: str = ""
+    for s in plan.services {
+        out.push("  ${visible(s.name)}: ${visible(s.run)}\n")
+        if !s.detail.is_empty() { out.push("    which runs: ${visible(s.detail)}\n") }
+        if s.dir != dir { out.push("    in ${visible(std.path.relative(dir, s.dir))}\n") }
+        if s.port is .Some(p) { out.push("    port $p\n") }
+    }
+    for i in plan.installs {
+        let place = if i.dir == dir { "" } else { " in ${visible(std.path.relative(dir, i.dir))}" }
+        out.push("  first, if you agree: ${i.command}$place\n")
+    }
+    if plan.databases is .Some(found) {
+        let images = std.text.join([visible(d.image) for d in found.list], ", ")
+        out.push("  first, if you agree: start ${names_of(found.list)} with Docker ($images)\n")
+    }
+    out
+}
