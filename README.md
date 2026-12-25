@@ -116,3 +116,7 @@ Needs [Blood](https://github.com/anomalyco/blood) 0.0.22.
 blood check && blood test
 blood build -o ./up --opt s --lto full && tests/e2e.sh && python3 tests/terminal.py
 ```
+
+## License
+
+[MIT](LICENSE)
