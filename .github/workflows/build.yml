@@ -44,6 +44,8 @@ jobs:
       - run: blood test
       - run: blood build -o ./up --opt s --lto full
         id: built
+        # Without this, it needs a Linux from about 2023 or later.
+        env: { BLOOD_NO_RELR: "1" }
       - run: tests/e2e.sh
       - run: python3 tests/terminal.py
         if: always() && steps.built.outcome == 'success'
@@ -76,6 +78,14 @@ jobs:
       - run: tests/e2e.sh
       - run: python3 tests/terminal.py
       - run: tests/install.sh
+
+  # One check with a steady name, for branch rules to require.
+  all-tests-passed:
+    if: always()
+    needs: [build, intel-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }} ${{ needs.intel-mac.result }}" = "success success"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
